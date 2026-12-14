@@ -1,3 +1,13 @@
+---
+name: drift-assets
+description: Source free stock photos, apply image effects (grain, duotone, gradients), and export scaled imagesets to Xcode asset catalogs
+triggers:
+  - drift assets
+  - find a stock photo
+  - hero image for this screen
+  - add imagery
+---
+
 # drift-assets — Stock Photo Sourcing & Visual Asset Pipeline
 
 ## Purpose

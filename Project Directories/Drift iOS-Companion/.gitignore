@@ -22,3 +22,7 @@ drift-reports/
 .drift-cache/
 DriftBar.xcodeproj.backup-*
 *.xcodeproj.backup-*
+.backups/
+
+# TypeScript build cache
+*.tsbuildinfo

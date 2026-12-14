@@ -1,0 +1,83 @@
+{
+  "id": "20261211-150946",
+  "project_name": "fixture",
+  "startedAt": "2026-12-11T15:10:36+08:00",
+  "timestamp": "2026-12-11T15:10:36+08:00",
+  "mode": "web-walkthrough",
+  "platform": "react",
+  "score": 0.5,
+  "status": "needs-review",
+  "summary": {
+    "total_screens_discovered": 0,
+    "events": 5,
+    "artifacts": 4,
+    "screenshots": 2,
+    "logs": 2,
+    "findings": 0,
+    "failed": 0,
+    "needs_review": 2,
+    "overall_score": 0.5,
+    "total_screens": 2,
+    "passing_screens": 1,
+    "review_screens": 2,
+    "critical_issues": 0,
+    "major_issues": 0,
+    "console_errors": 3,
+    "network_errors": 1,
+    "auto_fixed": 0,
+    "total_iterations": 1,
+    "status": "needs_review"
+  },
+  "screens": [
+    {
+      "name": "/",
+      "route": "http://127.0.0.1:4173/",
+      "status": "pass",
+      "screenshot_path": "run-20261211-150946/screens/01-screen.png",
+      "console": [],
+      "network": [],
+      "problems": [],
+      "discrepancies": []
+    },
+    {
+      "name": "/broken.html",
+      "route": "http://127.0.0.1:4173/broken.html",
+      "status": "review",
+      "screenshot_path": "run-20261211-150946/screens/02-broken-html.png",
+      "console": [
+        {
+          "type": "console",
+          "route": "/broken.html",
+          "level": "error",
+          "text": "Failed to load profile: 500"
+        },
+        {
+          "type": "pageerror",
+          "route": "/broken.html",
+          "text": "undefinedFunction is not defined"
+        },
+        {
+          "type": "console",
+          "route": "/broken.html",
+          "level": "error",
+          "text": "Failed to load resource: the server responded with a status of 404 (File not found)"
+        }
+      ],
+      "network": [
+        {
+          "type": "http-error",
+          "route": "/broken.html",
+          "url": "http://127.0.0.1:4173/missing-hero.png",
+          "status": 404
+        }
+      ],
+      "problems": [],
+      "discrepancies": []
+    }
+  ],
+  "problems": [],
+  "discovered_screens": [],
+  "iterations": [],
+  "failure": "",
+  "repo": "<project>"
+}

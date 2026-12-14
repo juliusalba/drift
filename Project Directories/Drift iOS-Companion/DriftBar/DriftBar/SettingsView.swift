@@ -4,6 +4,8 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var service: DriftService
     @State private var showSaved = false
+    @State private var saveError: String?
+    @State private var projectPathDraft = ""
 
     @State private var unsplashKey = ""
     @State private var pexelsKey = ""
@@ -30,9 +32,16 @@ struct SettingsView: View {
                 // Project
                 settingsSection(title: "Project", icon: "folder.fill") {
                     HStack {
-                        TextField("Select a project folder...", text: $service.settings.watchedProjectPath)
+                        // Edit a local draft and commit through setProjectPath()
+                        // — binding the settings field directly skipped path
+                        // validation, persistence, and the watcher re-wire.
+                        TextField("Select a project folder...", text: $projectPathDraft)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
+                            .onSubmit {
+                                service.setProjectPath((projectPathDraft as NSString).expandingTildeInPath)
+                                projectPathDraft = service.settings.watchedProjectPath
+                            }
                         Button("Browse") { selectFolder() }
                             .controlSize(.small)
                     }
@@ -137,9 +146,9 @@ struct SettingsView: View {
                         HStack {
                             Toggle(isOn: $service.settings.autoRunOnBuild) {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text("Auto-run on build")
+                                    Text("Audit after builds")
                                         .font(.system(size: 12))
-                                    Text("Analyze automatically after each Xcode build")
+                                    Text("Check design tokens after each build of this project")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.tertiary)
                                 }
@@ -156,8 +165,12 @@ struct SettingsView: View {
                         connectionRow("Unsplash", connected: !unsplashKey.isEmpty)
                         connectionRow("Pexels", connected: !pexelsKey.isEmpty)
                         connectionRow("Figma", connected: !figmaToken.isEmpty)
-                        connectionRow("Refero MCP", connected: true, note: "Via Claude Code")
-                        connectionRow("21st.dev MCP", connected: true, note: "Via Claude Code")
+                        // MCP availability is owned by Claude Code — don't
+                        // fabricate a green "Connected" we never verified.
+                        Text("Refero and 21st.dev MCPs are managed by Claude Code — status not verified here.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
 
@@ -190,16 +203,28 @@ struct SettingsView: View {
                         let path = service.settings.watchedProjectPath
                         service.settings = DriftSettings()
                         service.settings.watchedProjectPath = path
+                        // Persist — otherwise a restart resurrects old values.
+                        service.saveSettings()
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 20)
+
+                if let saveError {
+                    Text(saveError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 24)
+                }
+                Color.clear.frame(height: 20)
             }
         }
         .frame(minWidth: 500, minHeight: 600)
-        .onAppear { loadCredentials() }
+        .onAppear {
+            loadCredentials()
+            projectPathDraft = service.settings.watchedProjectPath
+        }
     }
 
     // MARK: - Section Container
@@ -344,20 +369,24 @@ struct SettingsView: View {
     }
 
     private func saveAll() {
+        // Track keychain failures — flashing "Saved" while SecItemAdd failed
+        // leaves the user believing a key is stored when it isn't.
+        var failures: [String] = []
+
         if !unsplashKey.isEmpty {
-            _ = KeychainService.save(key: .unsplashAccessKey, value: unsplashKey)
+            if !KeychainService.save(key: .unsplashAccessKey, value: unsplashKey) { failures.append("Unsplash") }
         } else {
             KeychainService.delete(key: .unsplashAccessKey)
         }
 
         if !pexelsKey.isEmpty {
-            _ = KeychainService.save(key: .pexelsApiKey, value: pexelsKey)
+            if !KeychainService.save(key: .pexelsApiKey, value: pexelsKey) { failures.append("Pexels") }
         } else {
             KeychainService.delete(key: .pexelsApiKey)
         }
 
         if !figmaToken.isEmpty {
-            _ = KeychainService.save(key: .figmaPersonalToken, value: figmaToken)
+            if !KeychainService.save(key: .figmaPersonalToken, value: figmaToken) { failures.append("Figma") }
         } else {
             KeychainService.delete(key: .figmaPersonalToken)
         }
@@ -365,9 +394,14 @@ struct SettingsView: View {
         _ = KeychainService.exportForScripts()
         service.saveSettings()
 
-        showSaved = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            showSaved = false
+        if failures.isEmpty {
+            saveError = nil
+            showSaved = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                showSaved = false
+            }
+        } else {
+            saveError = "Couldn't save to Keychain: \(failures.joined(separator: ", "))"
         }
     }
 
@@ -378,6 +412,12 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         panel.message = "Select your iOS project folder"
         panel.prompt = "Select"
+        if !service.settings.watchedProjectPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: service.settings.watchedProjectPath)
+                .deletingLastPathComponent()
+        } else {
+            panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        }
         if panel.runModal() == .OK, let url = panel.url {
             service.setProjectPath(url.path)
         }

@@ -14,6 +14,14 @@ final class BuildWatcher: ObservableObject {
     private let onBuildCompleted: () -> Void
     private let onReportsChanged: () -> Void
 
+    // Real debounce state: each FS event reschedules a single pending work
+    // item, so the callback fires once, after activity actually settles —
+    // the old `Thread.sleep(2)` fired mid-build, repeatedly, and blocked a
+    // GCD utility thread for the duration.
+    private let debounceQueue = DispatchQueue(label: "driftbar.buildwatcher.debounce")
+    private var buildDebounce: DispatchWorkItem?
+    private var reportsDebounce: DispatchWorkItem?
+
     init(onBuildCompleted: @escaping () -> Void, onReportsChanged: @escaping () -> Void) {
         self.onBuildCompleted = onBuildCompleted
         self.onReportsChanged = onReportsChanged
@@ -24,6 +32,31 @@ final class BuildWatcher: ObservableObject {
     }
 
     // MARK: - DerivedData Watching
+
+    /// Modification date of the newest Xcode build log for the project at `path`: the
+    /// DerivedData folders named after its .xcodeproj / .xcworkspace (or the folder itself).
+    nonisolated static func newestBuildLog(forProject path: String) -> Date? {
+        guard !path.isEmpty else { return nil }
+        let fm = FileManager.default
+        let top = (try? fm.contentsOfDirectory(atPath: path)) ?? []
+        var names = Set(top.filter { $0.hasSuffix(".xcodeproj") || $0.hasSuffix(".xcworkspace") }
+            .map { ($0 as NSString).deletingPathExtension })
+        names.insert((path as NSString).lastPathComponent)
+        let dd = NSHomeDirectory() + "/Library/Developer/Xcode/DerivedData"
+        let folders = ((try? fm.contentsOfDirectory(atPath: dd)) ?? [])
+            .filter { f in names.contains { f.hasPrefix($0 + "-") } }
+        var newest: Date?
+        for f in folders {
+            let logs = dd + "/" + f + "/Logs/Build"
+            for log in (try? fm.contentsOfDirectory(atPath: logs)) ?? [] where log.hasSuffix(".xcactivitylog") {
+                if let m = (try? fm.attributesOfItem(atPath: logs + "/" + log))?[.modificationDate] as? Date,
+                   m > (newest ?? .distantPast) {
+                    newest = m
+                }
+            }
+        }
+        return newest
+    }
 
     func watchDerivedData() {
         let derivedData = NSHomeDirectory() + "/Library/Developer/Xcode/DerivedData"
@@ -40,12 +73,17 @@ final class BuildWatcher: ObservableObject {
         )
 
         source.setEventHandler { [weak self] in
-            // Debounce: Xcode writes many files during a build.
-            // Wait for activity to settle before triggering.
-            Thread.sleep(forTimeInterval: 2.0)
-            DispatchQueue.main.async {
-                self?.lastBuildTime = Date()
-                self?.onBuildCompleted()
+            guard let self else { return }
+            self.debounceQueue.async {
+                self.buildDebounce?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.lastBuildTime = Date()
+                        self?.onBuildCompleted()
+                    }
+                }
+                self.buildDebounce = work
+                self.debounceQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
             }
         }
 
@@ -83,10 +121,17 @@ final class BuildWatcher: ObservableObject {
         )
 
         source.setEventHandler { [weak self] in
-            Thread.sleep(forTimeInterval: 1.0)
-            DispatchQueue.main.async {
-                self?.lastReportTime = Date()
-                self?.onReportsChanged()
+            guard let self else { return }
+            self.debounceQueue.async {
+                self.reportsDebounce?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.lastReportTime = Date()
+                        self?.onReportsChanged()
+                    }
+                }
+                self.reportsDebounce = work
+                self.debounceQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
             }
         }
 

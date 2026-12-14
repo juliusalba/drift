@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 /// Full-screen window for a live Claude Code session.
 /// Modern SaaS-style dashboard: hero status card, three-metric row,
@@ -9,15 +10,22 @@ struct DriftSessionView: View {
     @ObservedObject var recorder: SessionRecorder
     @ObservedObject var liveDiff: LiveGitWatcher
     @ObservedObject var explorer: AutoExplorer
+    @StateObject private var walkthrough = WalkthroughSessionStore()
+    @StateObject private var pluginRunner = DriftPluginRunner()
     var projectDirectory: URL?
 
     @State private var tick = Date()
-    @State private var showLog = true
+    @State private var showLog = false
     @State private var autoScroll = true
     @State private var pulse = false
     @State private var expandedDiffPath: String?
     @State private var expandedDiffText: String = ""
     @State private var deepCheck: Bool = false
+    @State private var pluginPlatform: DriftPluginPlatform = .auto
+    @State private var attachToServer: Bool = false
+    @State private var recordVideo: Bool = false
+    @State private var webURL: String = "http://127.0.0.1:3000"
+    @State private var selectedFinding: String?
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     init(session: DriftSession, projectDirectory: URL?) {
@@ -28,21 +36,30 @@ struct DriftSessionView: View {
         self.projectDirectory = projectDirectory
     }
 
+    // Redesigned 15 Dec 2026 (#10): title bar, header, then steps | stage | issues, with the
+    // explorer, changed files and raw output below. Parts live in SessionCockpit.swift.
     var body: some View {
-        ZStack {
-            backgroundGradient.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                topBar
-                Divider().opacity(0.4)
-
-                ScrollView {
+        VStack(spacing: 0) {
+            w2TitleBar
+            ScrollView {
+                VStack(spacing: 12) {
+                    w2Header
+                    HStack(alignment: .top, spacing: 12) {
+                        TrailCard(steps: trailSteps, model: DriftClaude.displayName.replacingOccurrences(of: "Claude ", with: ""),
+                                  footer: trailFooter)
+                            .frame(width: 300)
+                        w2Stage
+                        if failureNotice == nil {
+                            FindingsCard(title: session.isRunning ? "Found so far" : "Issues", findings: findings,
+                                         emptyText: session.isRunning ? "Nothing yet. Issues show here as Drift finds them." : "No issues found.",
+                                         selected: $selectedFinding) { w2FindingsFooter }
+                                .frame(width: 320)
+                        }
+                    }
+                    .frame(height: 540)
+                    .padding(.horizontal, 14)
                     VStack(spacing: Theme.Spacing.s5) {
-                        heroCard
-                        if shouldShowMirror { simulatorMirrorCard }
                         if shouldShowExplorer { explorerCard }
-                        metricsRow
-                        phaseTimelineCard
                         if !liveDiff.changes.isEmpty {
                             liveDiffCard
                         } else if !session.filesChanged.isEmpty {
@@ -50,13 +67,54 @@ struct DriftSessionView: View {
                         }
                         logCard
                     }
-                    .padding(Theme.Spacing.s5)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 14)
                 }
             }
         }
-        .frame(minWidth: 760, minHeight: 520)
+        .background(W2.tray)
+        .ignoresSafeArea(edges: .top)
+        .frame(minWidth: 1100, minHeight: 640)
         .onReceive(timer) { tick = $0 }
-        .onAppear { pulse = true }
+        .onAppear {
+            pulse = true
+            // Only a walkthrough that began with this run belongs in this window; the newest file
+            // on disk can be another project's (it showed COMPLETED for a failed run, #30).
+            walkthrough.notBefore = DriftSessionWindowManager.isPreview ? nil : session.startedAt?.addingTimeInterval(-60)
+            walkthrough.start()
+        }
+        .onDisappear { walkthrough.stop() }
+    }
+
+    // MARK: - Failure banner
+
+    /// A plain sentence for why the run failed, for errors the person can act on (#31).
+    private var failureExplanation: String? {
+        guard session.status == .failed else { return nil }
+        let raw = (session.lastError ?? "") + "\n" + session.output.suffix(2000)
+        if raw.contains("disabled Claude subscription access") {
+            return "Claude refused to run. The organization of the account Drift uses has turned off Claude Code for subscription logins, so pick another account for `claude_config_dir` in ~/.config/drift/config.json."
+        }
+        if raw.contains("Not logged in") || raw.contains("/login") {
+            return "Claude isn't signed in on the account Drift uses. Run `claude auth login` for that account."
+        }
+        if raw.contains("2.1.280 or newer") { return "The Claude CLI is too old for this model. Update Claude Code." }
+        return session.lastError
+    }
+
+    private func failureBanner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.s3) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Theme.Colors.fail)
+            Text(.init(text))
+                .font(Theme.Typography.base)
+                .foregroundStyle(Theme.Colors.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(Theme.Spacing.s3)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Theme.Colors.fail.opacity(0.10)))
+        .padding(.horizontal, Theme.Spacing.s5)
     }
 
     // MARK: - Background
@@ -124,6 +182,460 @@ struct DriftSessionView: View {
         .padding(.horizontal, Theme.Spacing.s5)
         .padding(.vertical, Theme.Spacing.s3)
         .background(.ultraThinMaterial)
+    }
+
+    // MARK: - Live cockpit
+
+    private var liveCockpit: some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.s4) {
+            VStack(spacing: Theme.Spacing.s4) {
+                cockpitHeader
+                cockpitStats
+                pluginRunnerControls
+                eventConsole
+                bridgeActions
+            }
+            .frame(minWidth: 360, idealWidth: 420, maxWidth: 500, alignment: .top)
+
+            liveVisualPane
+                .frame(maxWidth: .infinity, minHeight: 440, maxHeight: .infinity)
+        }
+        .padding(Theme.Spacing.s4)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.lg)
+                .fill(Theme.Colors.bgElevated)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.lg)
+                        .strokeBorder(Theme.Colors.border.opacity(0.75), lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, Theme.Spacing.s5)
+    }
+
+    private var cockpitHeader: some View {
+        HStack(spacing: Theme.Spacing.s3) {
+            ZStack {
+                RoundedRectangle(cornerRadius: Theme.Radius.md)
+                    .fill(cockpitTint.opacity(0.16))
+                    .frame(width: 36, height: 36)
+                Image(systemName: "viewfinder.rectangular")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(cockpitTint)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: Theme.Spacing.s2) {
+                    Text(walkthrough.latestSession?.app ?? "Live Tester")
+                        .font(Theme.Typography.lg)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Theme.Colors.text)
+                        .lineLimit(1)
+                    cockpitStatusBadge
+                }
+                Text(cockpitSubtitle)
+                    .font(Theme.Typography.sm)
+                    .foregroundStyle(Theme.Colors.textDim)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer()
+
+            Button { walkthrough.refresh() } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.plain)
+            .help("Refresh latest walkthrough session")
+        }
+    }
+
+    private var cockpitStatusBadge: some View {
+        let text = walkthrough.latestSession?.displayStatus ?? (session.isRunning ? "RUNNING" : "IDLE")
+        return Text(text)
+            .font(.system(size: 9, weight: .bold))
+            .tracking(0.7)
+            .foregroundStyle(cockpitTint)
+            .padding(.horizontal, Theme.Spacing.s2)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(cockpitTint.opacity(0.15)))
+    }
+
+    private var cockpitSubtitle: String {
+        if let current = walkthrough.latestSession?.currentEvent {
+            let screen = current.screen.isEmpty ? "Current step" : current.screen
+            return "\(screen) · \(current.headline)"
+        }
+        if session.isRunning, let phase = session.currentPhase { return phase }
+        return "Waiting for Drift walkthrough evidence."
+    }
+
+    private var cockpitTint: Color {
+        guard let status = walkthrough.latestSession?.status else {
+            return session.isRunning ? Theme.Colors.accent : Theme.Colors.textDim
+        }
+        if status == "completed" { return Theme.Colors.pass }
+        if status == "failed" { return Theme.Colors.fail }
+        if status == "needs-review" || status == "blocked" { return Theme.Colors.warn }
+        return Theme.Colors.accent
+    }
+
+    private var cockpitStats: some View {
+        let active = walkthrough.latestSession
+        let events = active?.events.count ?? session.phases.count
+        let shots = active?.artifacts.filter { $0.isVisual }.count ?? (recorder.currentFrame == nil ? 0 : 1)
+        let logs = active?.artifacts.filter { $0.kind.contains("log") || $0.mime.contains("text") }.count ?? 0
+        let problems = active?.problemEvents.count ?? 0
+        return HStack(spacing: Theme.Spacing.s2) {
+            cockpitStat("Events", value: events, tint: Theme.Colors.accent)
+            cockpitStat("Shots", value: shots, tint: Theme.Colors.pass)
+            cockpitStat("Logs", value: logs, tint: Theme.Colors.textDim)
+            cockpitStat("Issues", value: problems, tint: problems > 0 ? Theme.Colors.warn : Theme.Colors.textDim)
+        }
+    }
+
+    private var pluginRunnerControls: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s2) {
+            HStack(spacing: Theme.Spacing.s2) {
+                Picker("Platform", selection: $pluginPlatform) {
+                    ForEach(DriftPluginPlatform.allCases) { platform in
+                        Text(platform.label).tag(platform)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 240)
+
+                Spacer()
+
+                if pluginRunner.state.isRunning {
+                    Button(role: .destructive) {
+                        pluginRunner.stop()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                } else {
+                    Button {
+                        startPluginRunner()
+                    } label: {
+                        Label("Run Check", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(projectDirectory == nil)
+                }
+            }
+
+            HStack(spacing: Theme.Spacing.s2) {
+                Toggle("Attach", isOn: $attachToServer)
+                    .toggleStyle(.checkbox)
+                    .help("Use an already-running React/web server")
+
+                Toggle("Video", isOn: $recordVideo)
+                    .toggleStyle(.checkbox)
+                    .disabled(pluginPlatform == .react)
+                    .help("Ask iOS walkthroughs to record video")
+
+                TextField("http://127.0.0.1:3000", text: $webURL)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .disabled(pluginPlatform == .ios)
+            }
+            .font(Theme.Typography.xs)
+
+            pluginRunnerStatus
+        }
+        .padding(Theme.Spacing.s3)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.md)
+                .fill(Theme.Colors.bg.opacity(0.45))
+        )
+    }
+
+    @ViewBuilder
+    private var pluginRunnerStatus: some View {
+        switch pluginRunner.state {
+        case .idle:
+            Text("Runs the Drift plugin directly and streams results into this cockpit.")
+                .font(Theme.Typography.xs)
+                .foregroundStyle(Theme.Colors.textMuted)
+        case .running:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(pluginRunner.outputLine)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Theme.Colors.textDim)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        case .completed(let status):
+            HStack(spacing: 6) {
+                Image(systemName: status == "needs-review" ? "exclamationmark.triangle" : "checkmark.circle")
+                    .foregroundStyle(status == "needs-review" ? Theme.Colors.warn : Theme.Colors.pass)
+                Text("Plugin finished: \(status)")
+                    .font(Theme.Typography.xs)
+                    .foregroundStyle(Theme.Colors.textDim)
+                if pluginRunner.reportPath != nil {
+                    Button("Open") { pluginRunner.openReport() }
+                        .controlSize(.mini)
+                }
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "xmark.octagon")
+                    .foregroundStyle(Theme.Colors.fail)
+                Text(message)
+                    .font(Theme.Typography.xs)
+                    .foregroundStyle(Theme.Colors.fail)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private func startPluginRunner() {
+        pluginRunner.run(
+            projectDirectory: projectDirectory,
+            platform: pluginPlatform,
+            attachToServer: attachToServer,
+            url: webURL,
+            recordVideo: recordVideo
+        )
+    }
+
+    private func cockpitStat(_ label: String, value: Int, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(value)")
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Theme.Colors.textMuted)
+                .textCase(.uppercase)
+                .tracking(0.5)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Theme.Spacing.s3)
+        .padding(.vertical, Theme.Spacing.s2)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.md)
+                .fill(Theme.Colors.bg.opacity(0.5))
+        )
+    }
+
+    private var eventConsole: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s2) {
+            HStack {
+                Label("AI Steps", systemImage: "list.bullet.rectangle")
+                    .font(Theme.Typography.sm)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Theme.Colors.text)
+                Spacer()
+                Text("live")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(session.isRunning ? Theme.Colors.accent : Theme.Colors.textMuted)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 7) {
+                        let events = Array((walkthrough.latestSession?.events ?? []).suffix(12))
+                        if events.isEmpty {
+                            fallbackEventRows
+                        } else {
+                            ForEach(events) { event in
+                                WalkthroughEventRow(event: event)
+                                    .id(event.id)
+                            }
+                        }
+                    }
+                    .padding(Theme.Spacing.s2)
+                }
+                .frame(height: 236)
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.md)
+                        .fill(Theme.Colors.bg.opacity(0.55))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.md)
+                        .strokeBorder(Theme.Colors.border.opacity(0.6), lineWidth: 1)
+                )
+                .onChange(of: walkthrough.latestSession?.events.count ?? 0) { _, _ in
+                    if let id = walkthrough.latestSession?.events.last?.id {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo(id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            diagnosticStrip
+        }
+    }
+
+    @ViewBuilder
+    private var fallbackEventRows: some View {
+        if session.phases.isEmpty {
+            HStack(spacing: Theme.Spacing.s2) {
+                Image(systemName: "circle.dotted")
+                    .foregroundStyle(Theme.Colors.textMuted)
+                Text("No walkthrough session yet.")
+                    .font(Theme.Typography.sm)
+                    .foregroundStyle(Theme.Colors.textDim)
+            }
+        } else {
+            ForEach(Array(session.phases.suffix(6))) { phase in
+                HStack(alignment: .top, spacing: Theme.Spacing.s2) {
+                    Image(systemName: phase.state == .active ? "arrow.triangle.2.circlepath" : "checkmark.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(phase.state == .active ? Theme.Colors.accent : Theme.Colors.pass)
+                    Text(phase.text)
+                        .font(Theme.Typography.sm)
+                        .foregroundStyle(Theme.Colors.text)
+                        .lineLimit(2)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var diagnosticStrip: some View {
+        let diagnostics = Array((walkthrough.latestSession?.diagnosticEvents ?? []).suffix(2))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: diagnostics.isEmpty ? "checkmark.shield" : "exclamationmark.triangle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(diagnostics.isEmpty ? Theme.Colors.pass : Theme.Colors.warn)
+                Text(diagnostics.isEmpty ? "No console/network errors in latest session." : "\(diagnostics.count) recent diagnostic signal\(diagnostics.count == 1 ? "" : "s").")
+                    .font(Theme.Typography.xs)
+                    .foregroundStyle(Theme.Colors.textDim)
+                    .lineLimit(1)
+            }
+            if let latest = diagnostics.last {
+                Text(latest.console.isEmpty ? (latest.network.isEmpty ? latest.logs : latest.network) : latest.console)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Theme.Colors.textMuted)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+        }
+    }
+
+    private var bridgeActions: some View {
+        HStack(spacing: Theme.Spacing.s2) {
+            Button { walkthrough.openReport() } label: {
+                Label("Report", systemImage: "doc.text")
+            }
+            .disabled(walkthrough.latestSession?.markdown == nil)
+
+            Button { walkthrough.revealArtifacts() } label: {
+                Label("Artifacts", systemImage: "folder")
+            }
+            .disabled(walkthrough.latestSession?.artifactsDir == nil)
+
+            Button { walkthrough.copyProblemsPath() } label: {
+                Label("Problems", systemImage: "ladybug")
+            }
+            .disabled(walkthrough.latestSession?.problems == nil)
+
+            Spacer()
+
+            Button { walkthrough.copyBridgeCommand(projectDirectory: projectDirectory) } label: {
+                Image(systemName: "terminal")
+            }
+            .help("Copy the CLI command IDE agents can run")
+        }
+        .controlSize(.small)
+    }
+
+    private var liveVisualPane: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s3) {
+            HStack {
+                Label("Live App View", systemImage: "iphone.gen3")
+                    .font(Theme.Typography.sm)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Theme.Colors.text)
+                if let artifact = walkthrough.latestSession?.visualArtifact {
+                    Text(artifact.label)
+                        .font(Theme.Typography.xs)
+                        .foregroundStyle(Theme.Colors.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if session.isRunning || walkthrough.latestSession?.status == "active" {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                            .opacity(pulse ? 1 : 0.35)
+                        Text("REC")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: Theme.Radius.xl)
+                    .fill(Color.black)
+
+                if let image = walkthrough.latestImage ?? recorder.currentFrame {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(10)
+                } else {
+                    VStack(spacing: Theme.Spacing.s3) {
+                        Image(systemName: "rectangle.dashed")
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundStyle(.white.opacity(0.35))
+                        Text("Waiting for first screenshot")
+                            .font(Theme.Typography.sm)
+                            .foregroundStyle(.white.opacity(0.65))
+                        Text("Drift will attach simulator or web captures here.")
+                            .font(Theme.Typography.xs)
+                            .foregroundStyle(.white.opacity(0.38))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.Radius.xl)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var compactSessionStrip: some View {
+        HStack(spacing: Theme.Spacing.s4) {
+            miniRuntimeStat(icon: statusIcon, title: statusLabel, value: elapsedString, tint: statusColor)
+            miniRuntimeStat(icon: "waveform", title: "Phases", value: "\(session.phases.count)", tint: Theme.Colors.accent)
+            miniRuntimeStat(icon: "wrench.and.screwdriver", title: "Tool calls", value: "\(session.toolCallCount)", tint: Theme.Colors.accentSecondary)
+            miniRuntimeStat(icon: "doc.badge.gearshape", title: "Files", value: "\(max(session.filesChanged.count, liveDiff.changes.count))", tint: Theme.Colors.pass)
+        }
+        .padding(Theme.Spacing.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
+    private func miniRuntimeStat(icon: String, title: String, value: String, tint: Color) -> some View {
+        HStack(spacing: Theme.Spacing.s2) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(value)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.Colors.text)
+                    .lineLimit(1)
+                Text(title)
+                    .font(Theme.Typography.xs)
+                    .foregroundStyle(Theme.Colors.textMuted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Hero
@@ -213,6 +725,7 @@ struct DriftSessionView: View {
             return "Drift ran cleanly — no files modified. Open the HTML report for details."
         }
         if session.status == .cancelled { return "You stopped the session before it finished." }
+        if session.status == .failed { return "Claude stopped before finishing. The raw output below has the details." }
         if projectDirectory != nil { return "Preparing Claude Code…" }
         return "Waiting for a project."
     }
@@ -257,7 +770,7 @@ struct DriftSessionView: View {
                 explorerStatePill
                 Spacer()
                 if explorer.state == .exploring {
-                    Text("\(explorer.steps.count) / 20 steps")
+                    Text("\(explorer.steps.count) steps")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.Colors.textDim)
                 }
@@ -817,7 +1330,7 @@ struct DriftSessionView: View {
                     Label("Raw output", systemImage: "terminal")
                         .font(Theme.Typography.md)
                         .foregroundStyle(Theme.Colors.text)
-                    Text("(from Claude Opus 4.7)")
+                    Text("(from \(DriftClaude.displayName))")
                         .font(Theme.Typography.sm)
                         .foregroundStyle(Theme.Colors.textMuted)
                     Spacer()
@@ -1184,6 +1697,73 @@ private struct PhaseRow: View {
     }
 }
 
+private struct WalkthroughEventRow: View {
+    let event: WalkthroughEvent
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.s2) {
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(0.16))
+                    .frame(width: 22, height: 22)
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if !event.screen.isEmpty {
+                        Text(event.screen)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.Colors.text)
+                            .lineLimit(1)
+                    }
+                    Text(event.status.isEmpty ? event.type : event.status)
+                        .font(.system(size: 9, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(tint.opacity(0.12)))
+                }
+
+                Text(event.headline)
+                    .font(Theme.Typography.sm)
+                    .foregroundStyle(Theme.Colors.text)
+                    .lineLimit(2)
+
+                if !event.detail.isEmpty {
+                    Text(event.detail)
+                        .font(Theme.Typography.xs)
+                        .foregroundStyle(Theme.Colors.textMuted)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var tint: Color {
+        if event.status == "passed" || event.status == "completed" { return Theme.Colors.pass }
+        if event.status == "failed" || event.status == "blocked" { return Theme.Colors.fail }
+        if event.status == "needs-review" { return Theme.Colors.warn }
+        if event.type == "summary" { return Theme.Colors.accentSecondary }
+        return Theme.Colors.accent
+    }
+
+    private var icon: String {
+        if event.type == "summary" { return "checkmark.seal" }
+        if event.type == "finding" || event.type == "design-review" { return "exclamationmark.triangle" }
+        if event.type == "screen_capture" { return "camera" }
+        if event.type.contains("tap") || event.type == "action" { return "hand.tap" }
+        if event.status == "failed" || event.status == "blocked" { return "xmark" }
+        return "circle"
+    }
+}
+
 // MARK: - Window manager
 
 @MainActor
@@ -1197,14 +1777,53 @@ final class DriftSessionWindowManager: NSObject, NSWindowDelegate {
 
     /// Opens the session window and starts the given slash command.
     /// If a run is already in progress the existing window is brought forward.
-    func start(slashCommand: String, projectDirectory: URL) {
+    /// Debug captures only (`--session-preview running|done|failed <folder>`): the window filled
+    /// with sample phases and no Claude run, so each state can be screenshotted.
+    /// Set by `preview`: the window then shows the newest walkthrough on disk, whatever its age.
+    static var isPreview = false
+
+    func preview(state: String, projectDirectory: URL) {
+        Self.isPreview = true
+        let now = Date()
+        session.command = "/drift-check"
+        session.startedAt = now.addingTimeInterval(-72)
+        session.phases = [
+            .init(text: "Build the app", startedAt: now.addingTimeInterval(-72), endedAt: now.addingTimeInterval(-24), state: .completed),
+            .init(text: "Open it on the simulator", startedAt: now.addingTimeInterval(-24), endedAt: now.addingTimeInterval(-15), state: .completed),
+            .init(text: "Walk the screens", startedAt: now.addingTimeInterval(-15), endedAt: state == "running" ? nil : now, state: state == "running" ? .active : .completed),
+        ]
+        session.toolCallCount = 23
+        switch state {
+        case "failed":
+            session.phases = []
+            session.toolCallCount = 0
+            session.startedAt = now.addingTimeInterval(-17)
+            session.endedAt = now
+            session.output = "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access"
+            session.lastError = "Claude stopped with exit code 1"
+            session.status = .failed
+        case "done":
+            session.phases += [
+                .init(text: "Check tokens in the code", startedAt: now, endedAt: now.addingTimeInterval(38), state: .completed),
+                .init(text: "Write the report", startedAt: now, endedAt: now.addingTimeInterval(11), state: .completed),
+            ]
+            session.endedAt = now
+            session.status = .succeeded
+        default:
+            session.currentPhase = "Walking the screens"
+            session.status = .running
+        }
+        start(slashCommand: "/drift-check", projectDirectory: projectDirectory, run: false)
+    }
+
+    func start(slashCommand: String, projectDirectory: URL, run: Bool = true) {
         dismissMenuBarPopover()
 
         if window == nil {
             let view = DriftSessionView(session: session, projectDirectory: projectDirectory)
             let host = NSHostingView(rootView: view)
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 1100, height: 780),
+                contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -1213,7 +1832,9 @@ final class DriftSessionWindowManager: NSObject, NSWindowDelegate {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.contentView = host
-            w.minSize = NSSize(width: 760, height: 520)
+            w.minSize = NSSize(width: 1100, height: 640)
+            // The redesign is a light window with a dark stage; it keeps that look in dark mode (#10).
+            w.appearance = NSAppearance(named: .aqua)
             w.center()
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -1228,7 +1849,7 @@ final class DriftSessionWindowManager: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        if !session.isRunning {
+        if run, !session.isRunning {
             session.run(slashCommand: slashCommand, projectDirectory: projectDirectory)
         }
     }
@@ -1251,3 +1872,393 @@ final class DriftSessionWindowManager: NSObject, NSWindowDelegate {
         }
     }
 }
+
+// MARK: - Redesigned window: the session mapped onto SessionCockpit's parts (#10)
+
+extension DriftSessionView {
+    private var projectName: String { projectDirectory?.lastPathComponent ?? "this project" }
+    private var problems: [WalkthroughEvent] { walkthrough.latestSession?.problemEvents ?? [] }
+    private var visualShots: [WalkthroughArtifact] { (walkthrough.latestSession?.artifacts ?? []).filter { $0.isVisual } }
+    private var commandLabel: String {
+        switch session.command {
+        case "/drift-check", "/drift:check": "Design check"
+        case "/drift-fix", "/drift:fix": "Design fix"
+        case "/drift-loop", "/drift:loop": "Check and fix loop"
+        default: session.command.isEmpty ? "Drift session" : session.command
+        }
+    }
+
+    // MARK: Title bar
+
+    var w2TitleBar: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: DriftGlyph.image(.idle)).renderingMode(.template).resizable()
+                .frame(width: 15, height: 15).foregroundStyle(W2.accent)
+            Text(projectName).font(.system(size: 13)).foregroundStyle(W2.muted).lineLimit(1)
+            Text("/").font(.system(size: 13)).foregroundStyle(W2.faint)
+            Text(commandLabel).font(.system(size: 13, weight: .semibold)).foregroundStyle(W2.ink).lineLimit(1)
+            Spacer(minLength: 12)
+            W2Pill(kind: pillKind, text: pillText)
+            if !session.isRunning, failureNotice == nil {
+                exploreToolbarButton.buttonStyle(W2ButtonStyle())
+            }
+            if session.isRunning {
+                Button(action: session.cancel) { Label("Stop", systemImage: "stop.fill") }
+                    .buttonStyle(W2ButtonStyle())
+                    .keyboardShortcut(".", modifiers: .command)
+            } else {
+                if failureNotice == nil, walkthrough.latestSession?.markdown != nil {
+                    Button { walkthrough.openReport() } label: { Label("Open report", systemImage: "doc.text") }
+                        .buttonStyle(W2ButtonStyle())
+                }
+                if session.status == .succeeded, !problems.isEmpty, let dir = projectDirectory {
+                    Button {
+                        DriftSessionWindowManager.shared.start(slashCommand: "/drift-fix", projectDirectory: dir)
+                    } label: { Label("Fix \(problems.count) issue\(problems.count == 1 ? "" : "s")", systemImage: "sparkles") }
+                        .buttonStyle(W2ButtonStyle(dark: true))
+                }
+                if session.status != .idle {
+                    Button("Close") { closeWindow() }.buttonStyle(W2ButtonStyle()).keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(.leading, 86).padding(.trailing, 14)
+        .frame(height: 52)
+    }
+
+    private var pillKind: W2Pill.Kind {
+        switch session.status {
+        case .running: .running
+        case .failed: .fail
+        case .succeeded: problems.isEmpty ? .done : .warn
+        case .cancelled, .idle: .idle
+        }
+    }
+
+    private var pillText: String {
+        switch session.status {
+        case .running: "Running · \(elapsedString)"
+        case .failed: "Stopped after \(elapsedString)"
+        case .succeeded: problems.isEmpty ? "Passed in \(elapsedString)" : "Finished in \(elapsedString)"
+        case .cancelled: "Stopped"
+        case .idle: "Ready"
+        }
+    }
+
+    // MARK: Header
+
+    var w2Header: some View {
+        HStack(alignment: .bottom, spacing: 20) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headerTitle).font(.system(size: 22, weight: .semibold)).tracking(-0.3).foregroundStyle(W2.ink)
+                Text(headerLede).font(.system(size: 13)).foregroundStyle(W2.muted).lineLimit(1)
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 6) {
+                if failureNotice == nil, !visualShots.isEmpty { W2Chip(icon: "iphone", text: "\(visualShots.count) screens") }
+                W2Chip(icon: "wrench.and.screwdriver", text: "\(session.toolCallCount) tool calls")
+                W2Chip(icon: "person.crop.circle", text: accountLabel)
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, 2)
+    }
+
+    /// The login this repo's runs use (its .claude-account, #32), by its email when known.
+    private var accountLabel: String {
+        let dir = session.usedConfigDir ?? ClaudeCLI.configDir(for: projectDirectory)
+        if let email = ClaudeCLI.accountEmail(configDir: dir) { return email }
+        return (dir ?? "").isEmpty ? "~/.claude" : "~/" + ((dir ?? "") as NSString).lastPathComponent
+    }
+
+    /// The other login for a one-off run: personal for a RealP repo, RealP otherwise.
+    private var otherLogin: (dir: String, email: String) {
+        let home = NSHomeDirectory()
+        let current = ClaudeCLI.configDir(for: projectDirectory) ?? ""
+        let other = current.hasSuffix(".claude-work") ? home + "/.claude-personal" : home + "/.claude-work"
+        return (other, ClaudeCLI.accountEmail(configDir: other) ?? "~/" + (other as NSString).lastPathComponent)
+    }
+
+    private var headerTitle: String {
+        let n = problems.count, screens = visualShots.count
+        switch session.status {
+        case .idle: return "Ready to check \(projectName)"
+        case .running: return "Checking \(projectName) against its design"
+        case .cancelled: return "Check stopped"
+        case .failed: return session.toolCallCount == 0 ? "This check didn't start" : "This check stopped with an error"
+        case .succeeded:
+            if screens == 0 { return n == 0 ? "Check finished" : "\(n) issue\(n == 1 ? "" : "s") found" }
+            return n == 0 ? "No issues on \(screens) screens" : "\(n) issue\(n == 1 ? "" : "s") on \(screens) screens"
+        }
+    }
+
+    private var headerLede: String {
+        switch session.status {
+        case .idle: return "Choose what to check, then run it."
+        case .running: return session.currentPhase ?? "Starting Claude"
+        case .cancelled: return "You stopped it. Nothing else runs until you start it again."
+        case .failed: return failureNotice?.title ?? "Claude stopped before the check finished."
+        case .succeeded:
+            return problems.isEmpty ? "Every screen Drift visited matched the design."
+                : "Pick an issue to see where it is. Fix opens a branch and checks those screens again."
+        }
+    }
+
+    // MARK: Steps
+
+    private func durationText(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds.rounded())
+        return s < 60 ? "\(s)s" : "\(s / 60):" + String(format: "%02d", s % 60)
+    }
+
+    private var trailSteps: [TrailStep] {
+        var steps: [TrailStep] = session.phases.enumerated().map { i, p in
+            let state: TrailStep.State
+            switch p.state {
+            case .completed: state = .done
+            case .failed: state = .failed
+            case .active: state = session.isRunning ? .running : (session.status == .failed ? .failed : .warn)
+            }
+            let end = p.endedAt ?? (session.isRunning ? tick : session.endedAt ?? tick)
+            return TrailStep(id: "phase-\(i)", title: p.text, state: state, time: durationText(end.timeIntervalSince(p.startedAt)))
+        }
+        if let i = steps.lastIndex(where: { $0.state == .running }) {
+            steps[i].status = "Working"
+            steps[i].subs = walkthroughSubs
+        }
+        if steps.isEmpty {
+            if session.isRunning {
+                steps = [TrailStep(id: "start", title: "Start Claude", state: .running, time: elapsedString, status: "Starting")]
+            } else if session.status == .failed {
+                steps = [TrailStep(id: "start", title: "Start Claude", state: .failed, time: elapsedString,
+                                   status: failureNotice?.refused == true ? "Refused" : "Failed")]
+            }
+        }
+        return steps
+    }
+
+    /// The latest walkthrough events, as sub-steps of the running step.
+    private var walkthroughSubs: [TrailSub] {
+        let events = Array((walkthrough.latestSession?.events ?? []).suffix(5))
+        return events.enumerated().map { i, e in
+            let what = [e.screen, e.action].filter { !$0.isEmpty }.joined(separator: ": ")
+            return TrailSub(id: e.id, title: what.isEmpty ? e.type : what,
+                            detail: e.status.isEmpty ? nil : e.status,
+                            state: i == events.count - 1 ? .current : .done)
+        }
+    }
+
+    private var trailFooter: String {
+        switch session.status {
+        case .running: "\(elapsedString) so far"
+        case .idle: "Runs on your Claude subscription"
+        default: "Took \(elapsedString)"
+        }
+    }
+
+    // MARK: Issues
+
+    private var findings: [Finding] {
+        problems.map { e in
+            let high = e.status == "failed" || ["high", "critical", "error"].contains(e.severity.lowercased())
+            let title = [e.actual, e.action, e.recommendation].first { !$0.isEmpty } ?? e.type
+            let detail = e.expected.isEmpty ? e.recommendation : "The design asks for \(e.expected)."
+            var loc: String?
+            if !e.file.isEmpty {
+                loc = (e.file as NSString).lastPathComponent + (e.line.isEmpty ? "" : ":\(e.line)")
+            } else if !e.screen.isEmpty {
+                loc = e.screen
+            }
+            return Finding(id: e.id, severity: high ? .high : .medium, title: title,
+                           detail: detail == title ? "" : detail, location: loc)
+        }
+    }
+
+    /// Report, artifacts and the issues file, as small buttons that fit the 320 pt card.
+    private var w2FindingsFooter: some View {
+        HStack(spacing: 6) {
+            Button { walkthrough.openReport() } label: { Label("Report", systemImage: "doc.text") }
+                .disabled(walkthrough.latestSession?.markdown == nil)
+            Button { walkthrough.revealArtifacts() } label: { Label("Files", systemImage: "folder") }
+                .disabled(walkthrough.latestSession?.artifactsDir == nil)
+                .help("Show the captures and logs in Finder")
+            Spacer(minLength: 0)
+            Button { walkthrough.copyProblemsPath() } label: { Image(systemName: "doc.on.doc") }
+                .disabled(walkthrough.latestSession?.problems == nil)
+                .help("Copy the path of the issues file")
+            Button { walkthrough.copyBridgeCommand(projectDirectory: projectDirectory) } label: { Image(systemName: "terminal") }
+                .help("Copy the command an IDE agent can run")
+        }
+        .buttonStyle(W2ButtonStyle())
+        .controlSize(.small)
+    }
+
+    // MARK: Stage
+
+    @ViewBuilder var w2Stage: some View {
+        StageCard(title: stageTitle, trailing: stageTrailing, live: session.isRunning) {
+            if let notice = failureNotice {
+                Spacer(minLength: 0)
+                StageNoticeCard(title: notice.title, message: notice.message, raw: notice.raw) {
+                    if notice.refused {
+                        let other = otherLogin
+                        NoticeChoice(title: "Run once with \(other.email)",
+                                     detail: "This repo keeps its own login for later runs",
+                                     icon: "person.crop.circle", primary: true) {
+                            // A one-off, like `claude as personal`: the session uses it at launch only (#32).
+                            session.accountOverride = other.dir
+                            rerun()
+                        }
+                    }
+                    NoticeChoice(title: "Run again", icon: "arrow.clockwise", primary: !notice.refused) { rerun() }
+                    NoticeChoice(title: "Show this repo's login file", detail: ".claude-account, or none for your personal login", icon: "doc") {
+                        revealAccountFile()
+                    }
+                }
+                .padding(.horizontal, 24)
+                Spacer(minLength: 0)
+            } else if let img = walkthrough.latestImage {
+                Spacer(minLength: 0)
+                HStack(alignment: .center, spacing: 18) {
+                    DeviceShot(image: img, height: 390)
+                    if let f = calloutFinding {
+                        StageCallout(kind: f.severity == .high ? "Must fix" : "Worth fixing", title: f.title, detail: f.detail)
+                    }
+                }
+                Spacer(minLength: 0)
+                if !shotItems.isEmpty { ShotStrip(items: shotItems) }
+            } else if session.isRunning {
+                Spacer(minLength: 0)
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.small).tint(.white)
+                    Text("Waiting for the first capture").font(.system(size: 13, weight: .medium)).foregroundStyle(Color(hex: 0xF1F2F4))
+                    Text("Screens show here as Drift opens them.").font(.system(size: 12)).foregroundStyle(W2.stageText)
+                }
+                Spacer(minLength: 0)
+            } else {
+                Spacer(minLength: 0)
+                setupCard
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var stageTitle: String {
+        if failureNotice != nil { return "Nothing ran" }
+        if session.isRunning {
+            let size = walkthrough.latestImage?.size ?? .zero
+            return size.width > size.height ? "Live in the browser" : "Live on the simulator"
+        }
+        return walkthrough.latestImage == nil ? "Run options" : "Last capture"
+    }
+
+    private var stageTrailing: String? {
+        guard failureNotice == nil, let screen = walkthrough.latestSession?.currentEvent?.screen, !screen.isEmpty else { return nil }
+        return visualShots.isEmpty ? screen : "\(screen) · \(visualShots.count) captured"
+    }
+
+    private var calloutFinding: Finding? {
+        if let id = selectedFinding, let f = findings.first(where: { $0.id == id }) { return f }
+        return findings.last
+    }
+
+    private var shotItems: [ShotItem] {
+        let shots = Array(visualShots.suffix(8))
+        return shots.enumerated().map { i, a in
+            var label = a.label.isEmpty ? ((a.path as NSString).lastPathComponent as NSString).deletingPathExtension : a.label
+            for prefix in ["web-", "ios-"] where label.hasPrefix(prefix) { label.removeFirst(prefix.count) }
+            let hits = problems.filter { !$0.screenshotLabel.isEmpty && ($0.screenshotLabel == a.label || a.path.hasSuffix($0.screenshotLabel)) }
+            let result: ShotItem.Result = hits.contains { $0.status == "failed" } ? .fail : (hits.isEmpty ? .ok : .issue)
+            return ShotItem(id: a.path, path: a.path, label: label, result: result, current: i == shots.count - 1)
+        }
+    }
+
+    private var setupCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Check \(projectName)").font(.system(size: 15, weight: .semibold)).foregroundStyle(W2.ink)
+            Text("Drift builds the app, opens each screen and compares it with the design.")
+                .font(.system(size: 12.5)).foregroundStyle(W2.text).fixedSize(horizontal: false, vertical: true)
+            Picker("Platform", selection: $pluginPlatform) {
+                ForEach(DriftPluginPlatform.allCases) { Text($0.label).tag($0) }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            HStack(spacing: 14) {
+                Toggle("Use a running server", isOn: $attachToServer).toggleStyle(.checkbox)
+                Toggle("Record video", isOn: $recordVideo).toggleStyle(.checkbox).disabled(pluginPlatform == .react)
+            }
+            .font(.system(size: 12)).foregroundStyle(W2.text)
+            TextField("http://127.0.0.1:3000", text: $webURL)
+                .textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
+                .disabled(pluginPlatform == .ios)
+            HStack {
+                Spacer()
+                if pluginRunner.state.isRunning {
+                    Button { pluginRunner.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                        .buttonStyle(W2ButtonStyle())
+                } else {
+                    Button { startPluginRunner() } label: { Label("Run check", systemImage: "play.fill") }
+                        .buttonStyle(W2ButtonStyle(dark: true))
+                        .disabled(projectDirectory == nil)
+                }
+            }
+            pluginRunnerStatus
+        }
+        .padding(20)
+        .frame(width: 420)
+        .background(RoundedRectangle(cornerRadius: 16).fill(W2.card).shadow(color: .black.opacity(0.5), radius: 24, y: 16))
+        .environment(\.colorScheme, .light)
+    }
+
+    // MARK: Failure
+
+    struct FailureNotice {
+        let title: String
+        let message: String
+        let raw: String?
+        let refused: Bool
+    }
+
+    var failureNotice: FailureNotice? {
+        guard session.status == .failed else { return nil }
+        let tail = String(session.output.suffix(2000))
+        let raw = (session.lastError ?? "") + "\n" + tail
+        let lastLine = tail.split(separator: "\n").last.map(String.init)?.trimmingCharacters(in: .whitespaces)
+        if raw.contains("disabled Claude subscription access") {
+            return FailureNotice(
+                title: "Your organization turned off Claude Code for subscription logins",
+                message: "This repo runs on \(accountLabel), and its organization refused the run. Your other login is a subscription too.",
+                raw: lastLine, refused: true)
+        }
+        if raw.contains("Not logged in") || raw.contains("/login") {
+            return FailureNotice(title: "Claude isn't signed in",
+                                 message: "Drift's account \(accountLabel) has no Claude login. Sign in with `claude auth login` for that account, then run again.",
+                                 raw: lastLine, refused: false)
+        }
+        if raw.contains("2.1.280 or newer") {
+            return FailureNotice(title: "The Claude CLI is too old for this model",
+                                 message: "Update Claude Code, then run again.", raw: lastLine, refused: false)
+        }
+        return FailureNotice(title: "Claude stopped before the check finished",
+                             message: session.lastError ?? "It exited without saying why. The raw output below has the details.",
+                             raw: lastLine, refused: false)
+    }
+
+    /// Shows the .claude-account file that sets this repo's login, or the repo folder when it has none.
+    private func revealAccountFile() {
+        var dir = projectDirectory?.standardizedFileURL
+        while let d = dir, d.path != "/" {
+            let f = d.appendingPathComponent(".claude-account")
+            if FileManager.default.fileExists(atPath: f.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([f]); return
+            }
+            dir = d.deletingLastPathComponent()
+        }
+        if let p = projectDirectory { NSWorkspace.shared.activateFileViewerSelecting([p]) }
+    }
+
+    private func rerun() {
+        guard let dir = projectDirectory else { return }
+        let command = session.command.isEmpty ? "/drift-check" : session.command
+        DriftSessionWindowManager.shared.start(slashCommand: command, projectDirectory: dir)
+    }
+}
+

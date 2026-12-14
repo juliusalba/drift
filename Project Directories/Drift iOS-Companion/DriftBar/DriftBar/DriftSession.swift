@@ -27,6 +27,10 @@ final class DriftSession: ObservableObject {
     @Published var exitCode: Int32?
     @Published var filesChanged: [String] = []
     @Published var lastError: String?
+    /// A login for the next run only, like `claude as personal` (#32). Used once at launch.
+    var accountOverride: String?
+    /// The login folder the current or last run actually used ("" means ~/.claude).
+    @Published var usedConfigDir: String?
 
     /// Live simulator mirror + video recording. Starts as soon as `run()` fires
     /// and polls for a booted sim; begins recording the moment one shows up.
@@ -110,6 +114,13 @@ final class DriftSession: ObservableObject {
 
         writeStatusFile()
 
+        // Fresh log per run — the file is append-only during the session, so
+        // without this every previous session stays concatenated in it (and in
+        // the per-session copy).
+        if let url = logURL() {
+            try? Data().write(to: url)
+        }
+
         // Kick off the simulator mirror / recorder in parallel. It waits for
         // a booted sim, so it's safe to start before Claude actually boots one.
         recorder.start(projectDirectory: projectDirectory)
@@ -143,19 +154,19 @@ final class DriftSession: ObservableObject {
         task.executableURL = URL(fileURLWithPath: claude)
         task.arguments = [
             "-p", slashCommand,
-            "--model", "claude-opus-4-7",
+            "--model", DriftClaude.model,
             "--dangerously-skip-permissions",
             "--output-format", "text"
         ]
         task.currentDirectoryURL = projectDirectory
 
-        var env = ProcessInfo.processInfo.environment
-        env["CLAUDE_CODE_ACTION"] = "drift-session"
-        // Force Claude subscription (OAuth) — never API billing.
-        for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] {
-            env.removeValue(forKey: k)
+        var env = ClaudeCLI.environment(projectDirectory: projectDirectory)
+        if let once = accountOverride {
+            env["CLAUDE_CONFIG_DIR"] = once
+            accountOverride = nil
         }
+        usedConfigDir = env["CLAUDE_CONFIG_DIR"] ?? ""
+        env["CLAUDE_CODE_ACTION"] = "drift-session"
         task.environment = env
 
         let outPipe = Pipe()
@@ -202,8 +213,18 @@ final class DriftSession: ObservableObject {
     func cancel() {
         guard isRunning else { return }
         append("\n⏹ cancelled by user\n")
-        process?.terminate()
         status = .cancelled
+        if let proc = process {
+            proc.terminate()
+            // terminationHandler will call finish() and stamp endedAt.
+        } else {
+            // Cancelled before the process launched (still resolving claude):
+            // nothing will terminate, so close out the session state here or
+            // the elapsed clock ticks forever.
+            endedAt = Date()
+            currentPhase = nil
+            writeStatusFile()
+        }
         recorder.stop()
         liveDiff.stop()
         explorer.stop()
@@ -278,7 +299,17 @@ final class DriftSession: ObservableObject {
     private func finish(exit code: Int32, error: String?) {
         exitCode = code
         endedAt = Date()
-        if let error { lastError = error }
+        if let error {
+            lastError = error
+        } else if code != 0, status != .cancelled {
+            // Show what Claude printed last, so the header names the real cause
+            // instead of the "preparing" placeholder (#9).
+            let last = output.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .last { !$0.isEmpty }
+            lastError = last.map { "Claude stopped with exit code \(code): \($0)" }
+                ?? "Claude stopped with exit code \(code) before printing anything."
+        }
 
         // Release the process + pipe references now that the subprocess has
         // exited. Leaving them around holds file descriptors open inside the
@@ -364,6 +395,9 @@ final class DriftSession: ObservableObject {
         guard let src = logURL() else { return }
         let dest = dir.appendingPathComponent("session.log")
         Task.detached {
+            // copyItem fails silently if dest exists (e.g. re-run in the same
+            // recorder dir) — replace instead.
+            try? FileManager.default.removeItem(at: dest)
             try? FileManager.default.copyItem(at: src, to: dest)
         }
     }
@@ -417,48 +451,9 @@ final class DriftSession: ObservableObject {
     /// (loads the user's full login shell) and the location doesn't move between
     /// Runs, so memoize it for the app's lifetime. Thread-safe via lock because the
     /// lookup runs on a detached task.
-    nonisolated(unsafe) private static var _cachedClaudePath: String?
-    nonisolated private static let _claudeLock = NSLock()
 
     nonisolated private static func findClaude() -> String? {
-        _claudeLock.lock()
-        if let cached = _cachedClaudePath {
-            _claudeLock.unlock()
-            return cached
-        }
-        _claudeLock.unlock()
-
-        let which = Process()
-        which.launchPath = "/bin/bash"
-        which.arguments = ["-lc", "command -v claude || true"]
-        let pipe = Pipe()
-        which.standardOutput = pipe
-        which.standardError = Pipe()
-        try? which.run()
-        // Read BEFORE waitUntilExit so the subprocess can't deadlock writing
-        // into a full pipe buffer (bash -lc can be chatty if .zshrc prints).
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        which.waitUntilExit()
-        let found = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var resolved: String?
-        if !found.isEmpty, FileManager.default.isExecutableFile(atPath: found) {
-            resolved = found
-        } else {
-            let candidates = [
-                "/opt/homebrew/bin/claude",
-                "/usr/local/bin/claude",
-                "\(NSHomeDirectory())/.claude/local/claude",
-                "\(NSHomeDirectory())/.local/bin/claude"
-            ]
-            resolved = candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-        }
-        if let resolved {
-            _claudeLock.lock()
-            _cachedClaudePath = resolved
-            _claudeLock.unlock()
-        }
-        return resolved
+        ClaudeCLI.find()
     }
 
     nonisolated private static func gitChangedFiles(in dir: URL) -> [String] {
@@ -478,9 +473,16 @@ final class DriftSession: ObservableObject {
         guard git.terminationStatus == 0 else { return [] }
         let out = String(data: data, encoding: .utf8) ?? ""
         return out.split(separator: "\n").compactMap { line -> String? in
-            let s = line.trimmingCharacters(in: .whitespaces)
-            guard s.count > 3 else { return nil }
-            return String(s.dropFirst(3))
+            // Porcelain format is `XY<space>path` — the two status columns may
+            // legitimately be spaces (" M path"), so NEVER trim before slicing
+            // or the first character of the filename gets eaten.
+            guard line.count > 3 else { return nil }
+            var path = String(line.dropFirst(3))
+            // Renames/copies are `R  old -> new` — keep the new path.
+            if let range = path.range(of: " -> ") {
+                path = String(path[range.upperBound...])
+            }
+            return path.isEmpty ? nil : path
         }
     }
 }

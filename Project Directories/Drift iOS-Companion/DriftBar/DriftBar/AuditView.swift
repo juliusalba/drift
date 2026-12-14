@@ -11,16 +11,23 @@ final class AuditStore: ObservableObject {
     @Published var lastAutoScan: Date?
 
     private let engine = AuditEngine()
+    private var pending: URL?
 
+    /// One scan at a time: a request during a scan runs once when it ends (#29).
     func scan(at url: URL) {
         scanDirectory = url
+        if isScanning { pending = url; return }
         isScanning = true
-        Task.detached { [engine] in
+        Task.detached(priority: .utility) { [engine] in
             let report = engine.scan(directory: url)
             await MainActor.run {
                 self.report = report
                 self.isScanning = false
                 self.lastAutoScan = Date()
+                if let next = self.pending {
+                    self.pending = nil
+                    self.scan(at: next)
+                }
             }
         }
     }
@@ -158,7 +165,7 @@ struct AuditView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(fixer.isRunning || store.isScanning)
-            .help("Hand all \(r.count) violations to Claude Opus 4.6 — it will edit files in place to use Theme tokens, then DriftBar rescans and produces an HTML report")
+            .help("Hand all \(r.count) violations to \(DriftClaude.displayName) — it will edit files in place to use Theme tokens, then DriftBar rescans and produces an HTML report")
         }
         Button(action: rescan) { Image(systemName: "arrow.clockwise") }
             .help("Rescan the project for design-system violations")
@@ -402,6 +409,8 @@ struct AuditView: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.message = "Choose the project folder to audit"
+        panel.directoryURL = store.scanDirectory?.deletingLastPathComponent()
+            ?? URL(fileURLWithPath: NSHomeDirectory())
         if panel.runModal() == .OK, let url = panel.url {
             store.scan(at: url)
         }

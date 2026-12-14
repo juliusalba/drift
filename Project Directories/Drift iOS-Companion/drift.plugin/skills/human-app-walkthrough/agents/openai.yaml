@@ -1,0 +1,4 @@
+interface:
+  display_name: "Human App Walkthrough"
+  short_description: "Human-style visual app testing loop"
+  default_prompt: "Use $human-app-walkthrough to test this app like a human, covering screens, buttons, forms, navigation, and visual states."

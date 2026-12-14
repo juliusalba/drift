@@ -18,6 +18,8 @@ final class ChatStore: ObservableObject {
     @Published var lastError: String?
 
     private var currentTask: Task<Void, Never>?
+    private var currentProcess: Process?
+    private static var cachedClaudePath: String?
 
     func ask(question rawQ: String, projectDir: URL?, contextProvider: () -> String) {
         let q = rawQ.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,6 +47,12 @@ final class ChatStore: ObservableObject {
     }
 
     func cancel() {
+        // Kill the subprocess, not just the Swift task — otherwise claude
+        // keeps streaming into the transcript after "Stop".
+        if let proc = currentProcess, proc.isRunning {
+            proc.terminate()
+        }
+        currentProcess = nil
         currentTask?.cancel()
         currentTask = nil
         isAsking = false
@@ -55,29 +63,49 @@ final class ChatStore: ObservableObject {
         lastError = nil
     }
 
+    /// Appends a chunk to the message with the given id. Index-based addressing
+    /// broke whenever Clear ran mid-stream (crash in the error path, stale
+    /// process streaming into the wrong bubble after re-ask).
+    private func append(_ chunk: String, to messageID: UUID, replace: Bool = false) {
+        guard let i = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        if replace { messages[i].body = chunk } else { messages[i].body += chunk }
+    }
+
     private func run(prompt: String, projectDir: URL?) async {
         defer { Task { @MainActor in self.isAsking = false } }
 
-        guard let claude = Self.findClaude() else {
+        // Login-shell discovery can take seconds — keep it off the main actor
+        // and cache the result for the rest of the app's lifetime.
+        let claudePath: String?
+        if let cached = Self.cachedClaudePath {
+            claudePath = cached
+        } else {
+            claudePath = await Task.detached { Self.findClaude() }.value
+            Self.cachedClaudePath = claudePath
+        }
+        guard let claude = claudePath else {
             lastError = "claude CLI not on PATH"
             messages.append(Message(role: .system, body: "⚠️ claude CLI not found. Install from https://claude.com/code", at: Date()))
             return
         }
 
         // Pre-insert an empty assistant bubble so the UI can stream into it.
-        let assistantID = Message(role: .assistant, body: "", at: Date())
-        messages.append(assistantID)
-        let idx = messages.count - 1
+        let assistantMessage = Message(role: .assistant, body: "", at: Date())
+        messages.append(assistantMessage)
+        let messageID = assistantMessage.id
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: claude)
         task.arguments = [
             "-p", prompt,
-            "--model", "opus",
-            "--dangerously-skip-permissions",
+            "--model", DriftClaude.model,
+            // Q&A surface: read-only tools instead of unattended full access.
+            "--allowedTools", "Read,Glob,Grep",
             "--output-format", "text"
         ]
         if let projectDir { task.currentDirectoryURL = projectDir }
+        let env = ClaudeCLI.environment(projectDirectory: projectDir)
+        task.environment = env
 
         let stdout = Pipe()
         let stderr = Pipe()
@@ -88,26 +116,33 @@ final class ChatStore: ObservableObject {
             let data = h.availableData
             guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
             Task { @MainActor in
-                guard let self, idx < self.messages.count else { return }
-                self.messages[idx].body += chunk
+                self?.append(chunk, to: messageID)
             }
         }
         stderr.fileHandleForReading.readabilityHandler = { _ in /* silent */ }
 
         do {
             try task.run()
+            currentProcess = task
         } catch {
             await MainActor.run {
-                self.messages[idx].body = "⚠️ Couldn't launch claude: \(error.localizedDescription)"
+                self.append("⚠️ Couldn't launch claude: \(error.localizedDescription)", to: messageID, replace: true)
             }
             return
         }
 
         await withCheckedContinuation { cont in
             task.terminationHandler = { _ in
+                stdout.fileHandleForReading.readabilityHandler = nil
+                stderr.fileHandleForReading.readabilityHandler = nil
+                // Drain whatever was still buffered when the process exited —
+                // without this the tail of the answer is dropped.
+                let remainder = stdout.fileHandleForReading.readDataToEndOfFile()
                 DispatchQueue.main.async {
-                    stdout.fileHandleForReading.readabilityHandler = nil
-                    stderr.fileHandleForReading.readabilityHandler = nil
+                    if !remainder.isEmpty, let chunk = String(data: remainder, encoding: .utf8) {
+                        Task { @MainActor in self.append(chunk, to: messageID) }
+                    }
+                    self.currentProcess = nil
                     cont.resume()
                 }
             }
@@ -116,19 +151,7 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Helpers
 
-    private static func findClaude() -> String? {
-        let which = Process()
-        which.launchPath = "/bin/bash"
-        which.arguments = ["-lc", "command -v claude || true"]
-        let pipe = Pipe()
-        which.standardOutput = pipe
-        try? which.run(); which.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !out.isEmpty, FileManager.default.isExecutableFile(atPath: out) { return out }
-        for p in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude", NSHomeDirectory() + "/.claude/local/claude"] {
-            if FileManager.default.isExecutableFile(atPath: p) { return p }
-        }
-        return nil
+    nonisolated private static func findClaude() -> String? {
+        ClaudeCLI.find()
     }
 }

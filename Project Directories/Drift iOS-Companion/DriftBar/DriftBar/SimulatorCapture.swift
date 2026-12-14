@@ -80,17 +80,20 @@ enum SimulatorCapture {
         let appURL = try findBuiltApp(in: derived, scheme: config.scheme)
         onLog("  app: \(appURL.lastPathComponent)\n")
 
-        // Boot device (idempotent — ignore "already booted")
-        _ = runShell(["xcrun", "simctl", "boot", config.deviceName])
+        // Resolve the named device to a UDID and address every subsequent
+        // command to it — "booted" would hit whichever simulator happens to be
+        // up, which may be a different device entirely.
+        let udid = resolveDeviceUDID(named: config.deviceName) ?? "booted"
+        _ = runShell(["xcrun", "simctl", "boot", udid]) // idempotent — ignore "already booted"
         _ = runShell(["open", "-a", "Simulator"]) // bring the Simulator app up
         try await Task.sleep(nanoseconds: 1_200_000_000)
 
         // Install
-        let install = runShell(["xcrun", "simctl", "install", "booted", appURL.path])
+        let install = runShell(["xcrun", "simctl", "install", udid, appURL.path])
         guard install.exitCode == 0 else { throw Failure.simctlFailed(install.output) }
 
         // Launch
-        let launch = runShell(["xcrun", "simctl", "launch", "booted", config.bundleId])
+        let launch = runShell(["xcrun", "simctl", "launch", udid, config.bundleId])
         guard launch.exitCode == 0 else { throw Failure.simctlFailed(launch.output) }
 
         // Wait for first render
@@ -103,7 +106,7 @@ enum SimulatorCapture {
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let shot = runShell(["xcrun", "simctl", "io", "booted", "screenshot", outputURL.path])
+        let shot = runShell(["xcrun", "simctl", "io", udid, "screenshot", outputURL.path])
         guard shot.exitCode == 0, FileManager.default.fileExists(atPath: outputURL.path) else {
             throw Failure.simctlFailed(shot.output)
         }
@@ -150,6 +153,27 @@ enum SimulatorCapture {
         throw Failure.appNotFound
     }
 
+    /// Looks up the UDID for a device name via `simctl list -j`, preferring an
+    /// already-booted match so we never split work across two simulators.
+    private static func resolveDeviceUDID(named name: String) -> String? {
+        let list = runShell(["xcrun", "simctl", "list", "devices", "-j"])
+        guard list.exitCode == 0,
+              let data = list.output.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let runtimes = json["devices"] as? [String: Any] else { return nil }
+        var available: String?
+        for (_, entries) in runtimes {
+            guard let arr = entries as? [[String: Any]] else { continue }
+            for entry in arr where (entry["name"] as? String) == name {
+                guard let udid = entry["udid"] as? String,
+                      (entry["isAvailable"] as? Bool) != false else { continue }
+                if (entry["state"] as? String) == "Booted" { return udid }
+                if available == nil { available = udid }
+            }
+        }
+        return available
+    }
+
     // MARK: - Shell
 
     private struct ShellResult { let exitCode: Int32; let output: String }
@@ -163,8 +187,10 @@ enum SimulatorCapture {
         do { try p.run() } catch {
             return ShellResult(exitCode: -1, output: "launch failed: \(error.localizedDescription)")
         }
-        p.waitUntilExit()
+        // Drain before waitUntilExit — xcodebuild output exceeds the 64KB pipe
+        // buffer and the child blocks forever if nobody reads.
         let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
         return ShellResult(exitCode: p.terminationStatus, output: String(data: data, encoding: .utf8) ?? "")
     }
 

@@ -18,10 +18,14 @@ Generate visual compliance reports from Drift run data.
 Look for the most recent data in `drift-reports/`.
 
 ### 2. Generate Reports
-Use `report_generator.py` to create:
+Use `skills/drift-check/scripts/report_generator.py` (it lives in the drift-check skill) to create:
 - Markdown summary report
 - Interactive HTML report
 - Machine-readable JSON data
+
+```bash
+python3 skills/drift-check/scripts/report_generator.py --data drift-reports/run-<id>/data.json --output drift-reports
+```
 
 ### 3. Launch Dashboard (if available)
 If `drift-dashboard/` exists:
@@ -29,6 +33,8 @@ If `drift-dashboard/` exists:
 cd drift-dashboard && npm run dev
 ```
 Then open http://localhost:3000
+
+Set the `DRIFT_REPORTS_DIR` environment variable to point the dashboard at the project's `drift-reports/` directory (absolute path) so it reads the right run data.
 
 If no dashboard, output the Markdown report directly.
 

@@ -59,7 +59,7 @@ final class AuditEngine {
     private let excludedDirSegments: Set<String> = [
         "Pods", "Carthage", ".build", "DerivedData", "vendor", "node_modules",
         ".drift-cache", "drift-reports", ".git", ".swiftpm",
-        "Tests", "UITests", "DriftBarTests", ".xcodeproj"
+        "Tests", "UITests", "DriftBarTests", ".xcodeproj", "build"
     ]
 
     /// Allowed numeric literals per kind — these map to valid Theme tokens.
@@ -94,24 +94,39 @@ final class AuditEngine {
     private func scanSource(_ source: String, file: URL) -> [Violation] {
         var out: [Violation] = []
         let lines = source.components(separatedBy: .newlines)
+        // Track multiline-string state so embedded templates (HTML/CSS in
+        // `"""` blocks) aren't flagged — feeding those to the fixer told it
+        // to rewrite string content with Swift tokens, corrupting templates.
+        var inBlockString = false
         for (idx, line) in lines.enumerated() {
             let lineNum = idx + 1
+            let tripleQuotes = line.components(separatedBy: "\"\"\"").count - 1
+            if inBlockString {
+                if tripleQuotes % 2 == 1 { inBlockString = false }
+                continue
+            }
+            if tripleQuotes % 2 == 1 { inBlockString = true }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("//") { continue }
 
-            out.append(contentsOf: detectNamedColors(line, file: file, lineNum: lineNum))
-            out.append(contentsOf: detectHex(line, file: file, lineNum: lineNum))
-            out.append(contentsOf: detectSpacing(line, file: file, lineNum: lineNum))
-            out.append(contentsOf: detectRadius(line, file: file, lineNum: lineNum))
-            out.append(contentsOf: detectFontSize(line, file: file, lineNum: lineNum))
-            out.append(contentsOf: detectOpacity(line, file: file, lineNum: lineNum))
+            // A plain substring check before each detector: most lines match none, and the
+            // regex searches were the whole cost of a scan (134% CPU on laya-finance, #29).
+            if trimmed.isEmpty || !trimmed.contains(".") { continue }
+            if namedColors.contains(where: { trimmed.contains($0) }) {
+                out.append(contentsOf: detectNamedColors(line, file: file, lineNum: lineNum))
+            }
+            if line.contains("#") { out.append(contentsOf: detectHex(line, file: file, lineNum: lineNum)) }
+            if line.contains(".padding(") { out.append(contentsOf: detectSpacing(line, file: file, lineNum: lineNum)) }
+            if line.contains(".cornerRadius(") { out.append(contentsOf: detectRadius(line, file: file, lineNum: lineNum)) }
+            if line.contains("size:") { out.append(contentsOf: detectFontSize(line, file: file, lineNum: lineNum)) }
+            if line.contains(".opacity(") { out.append(contentsOf: detectOpacity(line, file: file, lineNum: lineNum)) }
         }
         return out
     }
 
     private func detectNamedColors(_ line: String, file: URL, lineNum: Int) -> [Violation] {
         var out: [Violation] = []
-        for name in namedColors {
+        for name in namedColors where line.contains(name) {
             let patterns = [
                 #"Color\.\#(name)\b"#,
                 #"\.foregroundStyle\(\.\#(name)\b"#,
@@ -137,7 +152,8 @@ final class AuditEngine {
 
     private func detectHex(_ line: String, file: URL, lineNum: Int) -> [Violation] {
         guard let range = line.range(of: #"#[0-9a-fA-F]{6}\b"#, options: .regularExpression) else { return [] }
-        // Ignore hex inside comments or string literals that are URLs
+        // Skip URLs (fragment identifiers look like hex colors).
+        guard !line.contains("://") else { return [] }
         return [Violation(
             file: file, line: lineNum,
             column: line.distance(from: line.startIndex, to: range.lowerBound) + 1,
@@ -195,6 +211,17 @@ final class AuditEngine {
 
     // MARK: Helpers
 
+    /// Compiled once per pattern; scans run on one background task at a time (AuditStore).
+    nonisolated(unsafe) private static var regexCache: [String: NSRegularExpression] = [:]
+    private static let regexLock = NSLock()
+    private static func regex(_ pattern: String) -> NSRegularExpression? {
+        regexLock.lock(); defer { regexLock.unlock() }
+        if let r = regexCache[pattern] { return r }
+        let r = try? NSRegularExpression(pattern: pattern)
+        regexCache[pattern] = r
+        return r
+    }
+
     private struct NumericMatch {
         let col: Int; let snippet: String
         let kind: Violation.Kind; let severity: Violation.Severity; let suggestion: String
@@ -207,7 +234,7 @@ final class AuditEngine {
     ) -> [NumericMatch] {
         var out: [NumericMatch] = []
         for p in patterns {
-            guard let regex = try? NSRegularExpression(pattern: p) else { continue }
+            guard let regex = Self.regex(p) else { continue }
             let ns = line as NSString
             let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
             for m in matches where m.numberOfRanges >= 2 {

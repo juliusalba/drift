@@ -1,5 +1,12 @@
 [
   {
+    "name": "Drift Walkthrough MCP",
+    "reason": "Local IDE/CLI bridge for live walkthrough sessions, screenshots, logs, artifacts, and problem export",
+    "setup": "Run drift.plugin/skills/human-app-walkthrough/scripts/walkthrough_mcp.py from the installed plugin path",
+    "tools": ["start_walkthrough_session", "record_walkthrough_event", "record_walkthrough_artifact", "finish_walkthrough_session", "export_walkthrough_problems"],
+    "used_by": ["drift-check", "drift-loop", "drift-report"]
+  },
+  {
     "name": "Figma MCP",
     "reason": "Required for fetching design frames and design tokens",
     "setup": "Connect via Claude Code MCP settings",

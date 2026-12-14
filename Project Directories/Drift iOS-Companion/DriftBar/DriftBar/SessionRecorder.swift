@@ -54,7 +54,13 @@ final class SessionRecorder: ObservableObject {
     /// automatically. Call `stop()` when the Claude session ends to finalize
     /// the MP4.
     func start(projectDirectory: URL) {
-        guard case .idle = state else { return }
+        // Allow restart from any terminal state — only an in-flight session
+        // blocks a new one. (.stopped/.failed previously made this one-shot.)
+        guard !isActive else { return }
+        sessionDir = nil
+        recordProcess = nil
+        recordStartedAt = nil
+        screenshotInFlight = false
         stopped = false
         frameCount = 0
         recordingSeconds = 0
@@ -143,9 +149,11 @@ final class SessionRecorder: ObservableObject {
                           "--codec=h264",
                           "--force",
                           mp4.path]
-        // simctl streams status to stderr; silence both — the MP4 file is the signal.
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        // simctl streams status to stderr; route both to /dev/null — an
+        // unread Pipe fills its 64KB buffer over a long session and blocks
+        // the recorder, silently stalling the MP4.
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
 
         proc.terminationHandler = { [weak self] _ in
             Task { @MainActor in

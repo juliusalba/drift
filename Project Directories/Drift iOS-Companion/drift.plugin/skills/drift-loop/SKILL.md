@@ -22,19 +22,32 @@ You are an autonomous QA agent running the full Drift cycle. Iterate until the a
 
 ```
 for iteration in 1..max_iterations:
-    1. Run drift-check (build -> capture -> analyze)
-    2. If all screens pass -> EXIT: PASS
-    3. Run drift-fix on fixable discrepancies
-    4. Rebuild (xcodebuild)
-    5. If build fails -> attempt compile error fixes -> rebuild
-    6. Re-capture all screens
-    7. Run regression guard:
+    1. Run drift-check (build -> human walkthrough -> screenshot/log capture -> analyze)
+    2. Persist evidence: screenshots, tap timeline, logs, network/API errors if visible, and report data
+    3. If all screens pass -> EXIT: PASS
+    4. Run drift-fix on fixable discrepancies
+    5. Use bundled design skills for visual critique and anti-slop review before accepting fixes
+    6. Rebuild (xcodebuild)
+    7. If build fails -> attempt compile error fixes -> rebuild
+    8. Re-capture all screens and rerun the walkthrough where coverage changed
+    9. Run regression guard:
        - Compare ALL screens against iteration N-1
        - If net score decreased -> git revert -> EXIT: CONFLICT
        - If specific screen regressed -> note it
-    8. Check exit conditions
-    9. Continue to next iteration
+    10. Check exit conditions
+    11. Continue to next iteration
 ```
+
+## Bundled Skills
+
+Use local bundled skills inside `${CLAUDE_PLUGIN_ROOT}/skills/`, not just globally installed copies:
+
+- `human-app-walkthrough` for screen-aware simulator exploration and evidence capture.
+- `ios-companion-accelerator` for fast iOS build/run/test loops.
+- `project-design-profile` to preserve durable design context.
+- `refero-first-ui-build` and `refero-design` for reference-backed visual decisions.
+- `impeccable` and `design-taste-frontend` for product UI craft.
+- `anti-slop-design-review` before marking an iteration acceptable.
 
 ## Exit Conditions
 - **PASS**: All screens score >= threshold

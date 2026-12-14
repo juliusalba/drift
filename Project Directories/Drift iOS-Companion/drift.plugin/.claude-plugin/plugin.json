@@ -1,0 +1,8 @@
+{
+  "name": "drift",
+  "version": "0.4.0",
+  "description": "Runs your React or SwiftUI app, captures every screen, catches console errors, failed requests and design-system drift, and shows it all in a local dashboard with fix prompts for Claude.",
+  "author": { "name": "Julius Alba" },
+  "repository": "https://github.com/juliusalba/drift",
+  "keywords": ["qa", "visual-testing", "swiftui", "react", "design-system", "dashboard"]
+}

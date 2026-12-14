@@ -10,6 +10,10 @@ struct ComparisonView: View {
     @State private var copiedIndex: Int? = nil
     @State private var showSaved = false
     @State private var sliderPosition: CGFloat = 0.5 // A/B slider: 0=current, 1=expected
+    /// Design reference loaded from `screen.designPath`. Without it the
+    /// slider has nothing to compare — the view says so instead of sliding
+    /// a divider over a single image.
+    @State private var designImage: NSImage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,6 +28,11 @@ struct ComparisonView: View {
                 // Right: Issue cards
                 issuePanel
                     .frame(width: 290)
+            }
+        }
+        .onAppear {
+            if let designPath = screen.designPath, !designPath.isEmpty {
+                designImage = NSImage(contentsOfFile: designPath)
             }
         }
     }
@@ -133,72 +142,103 @@ struct ComparisonView: View {
                     let displayH = fitWidth ? availW / imgAspect : availH
 
                     ZStack {
-                        // Base screenshot
+                        // Base: current screenshot
                         Image(nsImage: image)
                             .resizable()
                             .frame(width: displayW, height: displayH)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                        // A/B divider line
-                        Rectangle()
-                            .fill(.white.opacity(0.6))
-                            .frame(width: 2, height: displayH)
-                            .position(x: displayW * sliderPosition, y: displayH / 2)
+                        if let designImage {
+                            // Design reference revealed on the right of the
+                            // slider — this is the actual A/B comparison.
+                            Image(nsImage: designImage)
+                                .resizable()
+                                .frame(width: displayW, height: displayH)
+                                .mask(
+                                    HStack(spacing: 0) {
+                                        Color.clear
+                                            .frame(width: displayW * sliderPosition)
+                                        Rectangle()
+                                    }
+                                    .frame(width: displayW, height: displayH)
+                                )
 
-                        // Labels
-                        VStack {
-                            HStack {
-                                Text("CURRENT")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.black.opacity(0.5))
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                    .padding(8)
+                            // A/B divider line
+                            Rectangle()
+                                .fill(.white.opacity(0.6))
+                                .frame(width: 2, height: displayH)
+                                .position(x: displayW * sliderPosition, y: displayH / 2)
 
+                            // Labels
+                            VStack {
+                                HStack {
+                                    Text("CURRENT")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.5))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .padding(8)
+
+                                    Spacer()
+
+                                    Text("EXPECTED")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.5))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .padding(8)
+                                }
                                 Spacer()
-
-                                Text("EXPECTED")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.black.opacity(0.5))
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                    .padding(8)
                             }
-                            Spacer()
+                            .frame(width: displayW, height: displayH)
+                        } else {
+                            // No design reference — say so honestly.
+                            VStack {
+                                HStack {
+                                    Spacer()
+                                    Text("NO DESIGN REFERENCE")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.5))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .padding(8)
+                                }
+                                Spacer()
+                            }
+                            .frame(width: displayW, height: displayH)
                         }
-                        .frame(width: displayW, height: displayH)
-
-                        // Annotation overlays (above labels, clipped to image bounds)
-                        annotationOverlays(size: CGSize(width: displayW, height: displayH))
-                            .clipped()
                     }
                     .frame(width: displayW, height: displayH)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .shadow(color: .black.opacity(0.5), radius: 16, y: 4)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
-                    // Slider control at bottom
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 8) {
-                            Text("Current")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.5))
-                            Slider(value: $sliderPosition, in: 0...1)
-                                .frame(width: 200)
-                                .tint(.white.opacity(0.3))
-                            Text("Expected")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.5))
+                    // Slider control at bottom — only meaningful with a design.
+                    if designImage != nil {
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Text("Current")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white.opacity(0.5))
+                                Slider(value: $sliderPosition, in: 0...1)
+                                    .frame(width: 200)
+                                    .tint(.white.opacity(0.3))
+                                Text("Expected")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 12)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 12)
+                        .frame(width: geo.size.width, height: geo.size.height)
                     }
-                    .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     VStack(spacing: 8) {
                         Image(systemName: "photo.badge.exclamationmark")
@@ -213,82 +253,10 @@ struct ComparisonView: View {
         }
     }
 
-    /// Draw annotation overlays on the "expected" side of the slider.
-    private func annotationOverlays(size: CGSize) -> some View {
-        let positions = markerPositions(count: screen.discrepancies.count, in: size)
-
-        return ZStack {
-            ForEach(Array(screen.discrepancies.enumerated()), id: \.offset) { index, disc in
-                let pos = index < positions.count ? positions[index] : CGPoint(x: 20, y: 20)
-                let isSelected = selectedIssue == index + 1
-
-                // Only show on the "expected" side of the slider
-                if pos.x > size.width * sliderPosition - 20 {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            selectedIssue = isSelected ? nil : index + 1
-                        }
-                    } label: {
-                        VStack(spacing: 2) {
-                            // Marker circle
-                            ZStack {
-                                // Pulsing ring for open issues
-                                if disc.status == .open {
-                                    Circle()
-                                        .stroke(markerColor(disc.severity).opacity(0.3), lineWidth: 1)
-                                        .frame(width: isSelected ? 48 : 36, height: isSelected ? 48 : 36)
-                                }
-                                Circle()
-                                    .fill(markerColor(disc.severity).opacity(isSelected ? 0.3 : 0.15))
-                                    .frame(width: isSelected ? 36 : 28, height: isSelected ? 36 : 28)
-                                Circle()
-                                    .stroke(markerColor(disc.severity), lineWidth: isSelected ? 2.5 : 1.5)
-                                    .frame(width: isSelected ? 36 : 28, height: isSelected ? 36 : 28)
-                                Text("\(index + 1)")
-                                    .font(.system(size: isSelected ? 12 : 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.white)
-                            }
-
-                            // Mini label below marker
-                            if isSelected {
-                                VStack(spacing: 1) {
-                                    Text(disc.type.rawValue)
-                                        .font(.system(size: 8, weight: .bold))
-                                        .textCase(.uppercase)
-                                    if !disc.expected.isEmpty {
-                                        Text(disc.expected)
-                                            .font(.system(size: 8, design: .monospaced))
-                                    }
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(markerColor(disc.severity).opacity(0.85))
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                .shadow(color: .black.opacity(0.5), radius: 4, y: 2)
-                            }
-                        }
-                        .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .position(pos)
-                    .animation(.spring(response: 0.25), value: isSelected)
-                }
-            }
-        }
-        .frame(width: size.width, height: size.height)
-    }
-
-    private func markerPositions(count: Int, in size: CGSize) -> [CGPoint] {
-        let regions: [(CGFloat, CGFloat)] = [
-            (0.5, 0.10), (0.25, 0.28), (0.75, 0.22), (0.5, 0.48),
-            (0.30, 0.68), (0.70, 0.62), (0.5, 0.82), (0.20, 0.45),
-            (0.80, 0.38), (0.5, 0.30),
-        ]
-        return (0..<min(count, regions.count)).map { i in
-            CGPoint(x: size.width * regions[i].0, y: size.height * regions[i].1)
-        }
-    }
+    // Positioned discrepancy markers were removed: the pipeline carries no
+    // real element coordinates yet, and the old hardcoded screen-fraction
+    // positions actively misled users about where issues were. The issue
+    // panel on the right is the selection surface.
 
     // MARK: - Issue Panel
 

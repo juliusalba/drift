@@ -7,6 +7,8 @@ struct MenuBarView: View {
     @State private var hoveredScreen: String?
     @State private var screenFilter: ScreenFilter = .all
     @State private var showQuitConfirm = false
+    @ObservedObject private var assistant = AssistantStore.shared
+    @AppStorage("menuTab") private var tab = "today"
 
     enum ScreenFilter: String, CaseIterable {
         case all = "All"
@@ -21,8 +23,23 @@ struct MenuBarView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
+            Picker("", selection: $tab) {
+                Text("Today").tag("today")
+                Text("Storage").tag("storage")
+                Text("Checks").tag("checks")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
             Divider().opacity(0.5)
 
+            if tab == "today" {
+                TodayView(store: assistant)
+            } else if tab == "storage" {
+                StorageView(store: StorageStore.shared)
+            } else {
             ScrollView {
                 VStack(spacing: 0) {
                     if let run = service.latestRun {
@@ -54,13 +71,14 @@ struct MenuBarView: View {
                 }
                 .animation(.easeInOut(duration: 0.25), value: service.latestRun != nil)
             }
+            }
 
             Divider().opacity(0.5)
             actionsBar
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
         }
-        .frame(width: 420, height: 560)
+        .frame(width: 420, height: 620)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -69,13 +87,12 @@ struct MenuBarView: View {
     private var header: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(.blue.opacity(0.15))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Theme.Colors.accent.opacity(0.14))
                     .frame(width: 28, height: 28)
-                Image("MenuBarIcon")
-                    .resizable()
-                    .frame(width: 16, height: 16)
-                    .opacity(0.9)
+                Image(nsImage: DriftGlyph.image(.idle, pointSize: 18))
+                    .renderingMode(.template)
+                    .foregroundStyle(Theme.Colors.accent)
             }
 
             VStack(alignment: .leading, spacing: 1) {
@@ -89,6 +106,15 @@ struct MenuBarView: View {
             }
 
             Spacer()
+
+            Button {
+                ActivityWindowManager.shared.show()
+            } label: {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 13, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .help("Activity: what Drift did, and how jobs went")
 
             if service.isRunning {
                 HStack(spacing: 5) {
@@ -692,8 +718,15 @@ struct MenuBarView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(service.isRunning)
-                .help("Run drift-check (Cmd+R)")
+                .help("Run /drift-check in a live DriftBar session (right-click for Terminal)")
+                .contextMenu {
+                    Button("Run /drift-check in DriftBar") {
+                        service.runDriftCheck()
+                    }
+                    Button("Run /drift-check in Terminal…") {
+                        service.runDriftCheckInTerminal()
+                    }
+                }
             }
 
             Divider().frame(height: 12)

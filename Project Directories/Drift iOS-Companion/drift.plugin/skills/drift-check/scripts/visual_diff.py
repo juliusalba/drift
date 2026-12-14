@@ -4,7 +4,6 @@
 import json
 import sys
 import os
-import hashlib
 from pathlib import Path
 
 try:
@@ -15,11 +14,7 @@ except ImportError:
 
 
 def image_hash(image_path: str, hash_size: int = 16) -> str:
-    """Compute a perceptual hash (average hash) for an image."""
-    if not HAS_PIL:
-        with open(image_path, 'rb') as f:
-            return hashlib.md5(f.read()).hexdigest()
-
+    """Compute a perceptual hash (average hash) for an image. Requires PIL."""
     img = Image.open(image_path).convert('L').resize((hash_size, hash_size), Image.LANCZOS)
     pixels = list(img.getdata())
     avg = sum(pixels) / len(pixels)
@@ -41,10 +36,7 @@ def hamming_distance(hash1: str, hash2: str) -> int:
 
 
 def compute_ssim_simple(img1_path: str, img2_path: str) -> float:
-    """Compute a simplified structural similarity between two images."""
-    if not HAS_PIL:
-        return 0.0
-
+    """Compute a simplified structural similarity between two images. Requires PIL."""
     img1 = Image.open(img1_path).convert('L').resize((256, 256), Image.LANCZOS)
     img2 = Image.open(img2_path).convert('L').resize((256, 256), Image.LANCZOS)
 
@@ -75,14 +67,27 @@ def compare_images(build_path: str, design_path: str) -> dict:
         return {'error': f'Build image not found: {build_path}'}
     if not os.path.exists(design_path):
         return {'error': f'Design image not found: {design_path}'}
+    if not HAS_PIL:
+        return {
+            'available': False,
+            'reason': 'Pillow not installed',
+            'build_image': build_path,
+            'design_image': design_path,
+        }
 
-    hash1 = image_hash(build_path)
-    hash2 = image_hash(design_path)
+    try:
+        hash1 = image_hash(build_path)
+        hash2 = image_hash(design_path)
+        ssim = compute_ssim_simple(build_path, design_path)
+    except (OSError, ValueError) as e:
+        return {
+            'error': f'Could not read image: {e}',
+            'build_image': build_path,
+            'design_image': design_path,
+        }
     distance = hamming_distance(hash1, hash2)
     max_distance = len(hash1) * 4
     hash_similarity = 1.0 - (distance / max_distance) if max_distance > 0 else 0.0
-
-    ssim = compute_ssim_simple(build_path, design_path)
 
     combined_score = round(0.6 * ssim + 0.4 * hash_similarity, 4)
 
@@ -107,11 +112,17 @@ def compare_iterations(prev_dir: str, curr_dir: str) -> dict:
 
     comparisons = []
     regressions = []
+    skipped = []
 
     for name in set(prev_screens) & set(curr_screens):
         result = compare_images(curr_screens[name], prev_screens[name])
         result['screen_name'] = name
         comparisons.append(result)
+
+        # Skip (don't flag) screens where comparison was unavailable or errored.
+        if result.get('available') is False or result.get('error'):
+            skipped.append(name)
+            continue
 
         if result.get('combined_score', 1.0) < 0.85:
             regressions.append(name)
@@ -122,6 +133,7 @@ def compare_iterations(prev_dir: str, curr_dir: str) -> dict:
     return {
         'comparisons': comparisons,
         'regressions': regressions,
+        'skipped': skipped,
         'new_screens': new_screens,
         'removed_screens': removed_screens,
         'has_regressions': len(regressions) > 0,
