@@ -1,0 +1,14 @@
+{
+  "name": "drift-local",
+  "description": "Local marketplace for the Drift plugin.",
+  "owner": {
+    "name": "Julius Alba"
+  },
+  "plugins": [
+    {
+      "name": "drift",
+      "source": "./drift.plugin",
+      "description": "Visual QA and design co-pilot for React and SwiftUI apps, with a local dashboard."
+    }
+  ]
+}

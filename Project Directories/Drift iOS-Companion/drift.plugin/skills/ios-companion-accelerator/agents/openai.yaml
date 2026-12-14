@@ -1,0 +1,4 @@
+interface:
+  display_name: "iOS Companion Accelerator"
+  short_description: "Fast simulator, design, backend iOS loop"
+  default_prompt: "Use $ios-companion-accelerator to build and verify this iOS app feature with simulator, design, backend, and walkthrough loops."

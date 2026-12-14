@@ -83,14 +83,25 @@ enum DesignSystemInitializer {
             .first?.0
     }
 
+    /// Swift files under dir, skipping build output and dependencies at every level, and
+    /// stopping at 2,000: enough to rank folders without walking a whole repo (#29).
     private static func swiftCount(in dir: URL) -> Int {
         guard let en = FileManager.default.enumerator(
             at: dir,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return 0 }
         var n = 0
-        for case let url as URL in en where url.pathExtension == "swift" { n += 1 }
+        for case let url as URL in en {
+            if skippedDirs.contains(url.lastPathComponent) || url.lastPathComponent == "build" {
+                en.skipDescendants()
+                continue
+            }
+            if url.pathExtension == "swift" {
+                n += 1
+                if n >= 2000 { break }
+            }
+        }
         return n
     }
 

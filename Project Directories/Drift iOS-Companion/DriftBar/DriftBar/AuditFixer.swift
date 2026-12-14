@@ -52,17 +52,38 @@ final class AuditFixer: ObservableObject {
     }
 
     func run(report: AuditEngine.Report, in projectDirectory: URL) async throws {
+        // Reentrancy guard — the UI button disable was the only thing
+        // preventing two concurrent claude processes editing the same files.
+        guard !isRunning else { return }
         guard !report.violations.isEmpty else { throw FixerError.noViolations }
-        guard let claude = try? Self.findClaude() else { throw FixerError.claudeNotFound }
-        guard DesignSystemInitializer.isInitialized(in: projectDirectory) else {
-            throw FixerError.themeMissing
-        }
-        if let dirty = Self.gitDirtySummary(in: projectDirectory) {
-            throw FixerError.dirtyGit(dirty)
+
+        // Mark running for the whole span including the BEFORE capture (an
+        // xcodebuild that can take minutes) so cancel() has a live target and
+        // BuildWatcher's isActive check holds.
+        isRunning = true
+        log = ""
+        filesChanged = []
+        lastExitCode = nil
+        Self.isActive = true
+        defer {
+            isRunning = false
+            Self.isActive = false
         }
 
-        Self.isActive = true
-        defer { Self.isActive = false }
+        // Pre-flight checks shell out / walk the project tree — keep them off
+        // the main actor.
+        let preflight = await Task.detached {
+            (claude: try? Self.findClaude(),
+             initialized: DesignSystemInitializer.isInitialized(in: projectDirectory),
+             dirty: Self.gitDirtySummary(in: projectDirectory),
+             isGitRepo: Self.isGitRepo(in: projectDirectory))
+        }.value
+        guard let claude = preflight.claude else { throw FixerError.claudeNotFound }
+        guard preflight.initialized else { throw FixerError.themeMissing }
+        if let dirty = preflight.dirty { throw FixerError.dirtyGit(dirty) }
+        if !preflight.isGitRepo {
+            append("⚠️ not a git repo — fixes have NO undo. Consider git init first.\n")
+        }
 
         let startedAt = Date()
         let beforeReport = report
@@ -91,27 +112,24 @@ final class AuditFixer: ObservableObject {
                 append("  ⚠️ before capture skipped: \(error.localizedDescription)\n")
             }
         }
-        let promptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("drift-audit-\(UUID().uuidString.prefix(8)).md")
-        try prompt.write(to: promptURL, atomically: true, encoding: .utf8)
-
-        log = ""
-        filesChanged = []
-        lastExitCode = nil
-        isRunning = true
         append("▶ running claude -p  (project: \(projectDirectory.lastPathComponent))\n")
-        append("  prompt: \(promptURL.path)\n")
         append("  violations: \(report.count)\n\n")
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: claude)
+        // The prompt goes via stdin, NOT argv — a large violation list blows
+        // past ARG_MAX (~1MB) and posix_spawn fails with E2BIG.
+        // Tool access is scoped to file editing — no unattended shell.
         task.arguments = [
-            "-p", prompt,
-            "--dangerously-skip-permissions",
+            "-p",
+            "--model", DriftClaude.model,
+            "--allowedTools", "Read,Edit,Write,Glob,Grep",
             "--output-format", "text"
         ]
+        let stdinPipe = Pipe()
+        task.standardInput = stdinPipe
         task.currentDirectoryURL = projectDirectory
-        var env = ProcessInfo.processInfo.environment
+        var env = ClaudeCLI.environment(projectDirectory: projectDirectory)
         env["CLAUDE_CODE_ACTION"] = "drift-audit-fix"
         task.environment = env
 
@@ -134,33 +152,51 @@ final class AuditFixer: ObservableObject {
         do {
             try task.run()
         } catch {
-            isRunning = false
             append("\n✘ failed to launch claude: \(error.localizedDescription)")
             throw error
         }
 
+        // Feed the prompt through stdin off the main actor (a >64KB write
+        // blocks until the child consumes it).
+        let promptData = Data(prompt.utf8)
+        DispatchQueue.global(qos: .userInitiated).async {
+            stdinPipe.fileHandleForWriting.write(promptData)
+            try? stdinPipe.fileHandleForWriting.close()
+        }
+
         await withCheckedContinuation { cont in
             task.terminationHandler = { p in
+                // Drain anything still buffered (the DRIFT_FIX_SUMMARY line
+                // frequently lands here) before removing the handlers.
+                stdout.fileHandleForReading.readabilityHandler = nil
+                stderr.fileHandleForReading.readabilityHandler = nil
+                let outRest = stdout.fileHandleForReading.readDataToEndOfFile()
+                let errRest = stderr.fileHandleForReading.readDataToEndOfFile()
                 DispatchQueue.main.async {
+                    if !outRest.isEmpty { self.append(String(decoding: outRest, as: UTF8.self)) }
+                    if !errRest.isEmpty { self.append(String(decoding: errRest, as: UTF8.self)) }
                     self.lastExitCode = p.terminationStatus
-                    self.isRunning = false
                     self.process = nil
-                    stdout.fileHandleForReading.readabilityHandler = nil
-                    stderr.fileHandleForReading.readabilityHandler = nil
                     self.append("\n\(p.terminationStatus == 0 ? "✓" : "✘") exit \(p.terminationStatus)\n")
-                    self.filesChanged = Self.gitChangedFiles(in: projectDirectory)
-                    if !self.filesChanged.isEmpty {
-                        self.append("changed: \(self.filesChanged.count) file(s)\n")
-                        self.filesChanged.prefix(20).forEach { self.append("  • \($0)\n") }
-                    }
                     cont.resume()
                 }
             }
         }
 
-        // Post-run: rescan + build HTML report comparing before/after.
-        let afterReport = AuditEngine().scan(directory: projectDirectory)
-        let gitDiff = Self.gitDiff(in: projectDirectory)
+        // Post-run: rescan + git diff off the main actor (full project walk +
+        // potentially large diff), then build the HTML report.
+        let postRun = await Task.detached {
+            (changed: Self.gitChangedFiles(in: projectDirectory),
+             after: AuditEngine().scan(directory: projectDirectory),
+             diff: Self.gitDiff(in: projectDirectory))
+        }.value
+        self.filesChanged = postRun.changed
+        if !postRun.changed.isEmpty {
+            append("changed: \(postRun.changed.count) file(s)\n")
+            postRun.changed.prefix(20).forEach { append("  • \($0)\n") }
+        }
+        let afterReport = postRun.after
+        let gitDiff = postRun.diff
 
         // Optional: capture AFTER screenshot (rebuilds the app so the fixes are visible).
         if let cfg = captureConfig {
@@ -245,68 +281,77 @@ final class AuditFixer: ObservableObject {
 
     // MARK: - Utilities
 
-    private static func findClaude() throws -> String {
-        // Try `which claude` first; fall back to common install paths.
-        let which = Process()
-        which.launchPath = "/bin/bash"
-        which.arguments = ["-lc", "command -v claude || true"]
-        let pipe = Pipe()
-        which.standardOutput = pipe
-        try which.run(); which.waitUntilExit()
-        let found = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !found.isEmpty, FileManager.default.isExecutableFile(atPath: found) { return found }
+    nonisolated private static func findClaude() throws -> String {
+        guard let path = ClaudeCLI.find() else { throw FixerError.claudeNotFound }
+        return path
+    }
 
-        let candidates = [
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-            "\(NSHomeDirectory())/.claude/local/claude",
-            "\(NSHomeDirectory())/.local/bin/claude"
-        ]
-        for c in candidates where FileManager.default.isExecutableFile(atPath: c) { return c }
-        throw FixerError.claudeNotFound
+    /// True when the directory is inside a git work tree.
+    nonisolated private static func isGitRepo(in dir: URL) -> Bool {
+        let git = Process()
+        git.launchPath = "/usr/bin/env"
+        git.arguments = ["git", "-C", dir.path, "rev-parse", "--is-inside-work-tree"]
+        let pipe = Pipe()
+        git.standardOutput = pipe
+        git.standardError = Pipe()
+        do { try git.run() } catch { return false }
+        _ = pipe.fileHandleForReading.readDataToEndOfFile()
+        git.waitUntilExit()
+        return git.terminationStatus == 0
     }
 
     /// Returns a short summary string if the working tree is dirty, else nil.
     /// Silently returns nil if the project isn't a git repo (can't enforce).
-    private static func gitDirtySummary(in dir: URL) -> String? {
+    nonisolated private static func gitDirtySummary(in dir: URL) -> String? {
         let git = Process()
         git.launchPath = "/usr/bin/env"
         git.arguments = ["git", "-C", dir.path, "status", "--porcelain"]
         let outPipe = Pipe(); let errPipe = Pipe()
         git.standardOutput = outPipe
         git.standardError = errPipe
-        do { try git.run(); git.waitUntilExit() } catch { return nil }
-        guard git.terminationStatus == 0 else { return nil }   // not a git repo
+        do { try git.run() } catch { return nil }
+        // Read before waitUntilExit — hundreds of dirty files exceed the
+        // 64KB pipe buffer and deadlock.
         let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        git.waitUntilExit()
+        guard git.terminationStatus == 0 else { return nil }   // not a git repo
         let lines = out.split(separator: "\n").filter { !$0.isEmpty }
         if lines.isEmpty { return nil }
         return "\(lines.count) modified file\(lines.count == 1 ? "" : "s")"
     }
 
-    private static func gitDiff(in dir: URL) -> String {
+    nonisolated private static func gitDiff(in dir: URL) -> String {
         let git = Process()
         git.launchPath = "/usr/bin/env"
         git.arguments = ["git", "-C", dir.path, "diff", "HEAD", "--no-color", "--unified=3"]
         let pipe = Pipe()
         git.standardOutput = pipe
         git.standardError = Pipe()
-        do { try git.run(); git.waitUntilExit() } catch { return "" }
-        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        do { try git.run() } catch { return "" }
+        // Read before waitUntilExit — full diffs routinely exceed 64KB.
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        git.waitUntilExit()
+        return out
     }
 
-    private static func gitChangedFiles(in dir: URL) -> [String] {
+    nonisolated private static func gitChangedFiles(in dir: URL) -> [String] {
         let git = Process()
         git.launchPath = "/usr/bin/env"
         git.arguments = ["git", "-C", dir.path, "status", "--porcelain"]
         let pipe = Pipe()
         git.standardOutput = pipe
-        do { try git.run(); git.waitUntilExit() } catch { return [] }
+        do { try git.run() } catch { return [] }
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        git.waitUntilExit()
         return out.split(separator: "\n").compactMap { line -> String? in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.count > 3 else { return nil }
-            return String(trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces))
+            // Porcelain is `XY<space>path` — don't trim before slicing or the
+            // first character of the filename gets eaten on " M path" lines.
+            guard line.count > 3 else { return nil }
+            var path = String(line.dropFirst(3))
+            if let range = path.range(of: " -> ") {
+                path = String(path[range.upperBound...])
+            }
+            return path.isEmpty ? nil : path
         }
     }
 }

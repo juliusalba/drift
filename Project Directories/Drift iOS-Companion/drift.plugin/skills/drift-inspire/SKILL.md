@@ -1,8 +1,18 @@
+---
+name: drift-inspire
+description: Pull design inspiration from Refero, 21st.dev, and Figma tokens, then synthesize the best patterns into SwiftUI for a target screen
+triggers:
+  - drift inspire
+  - design inspiration
+  - how do top apps design this
+  - upgrade this screen
+---
+
 # drift-inspire — Design Inspiration from Real Products
 
 ## Purpose
 
-Pull design inspiration from real-world apps (via Refero), production-ready component libraries (via 21st.dev), and your own Figma tokens — then synthesize the best patterns into SwiftUI code for your iOS app.
+Pull design inspiration from real-world apps (via Refero), production-ready component libraries (via 21st.dev), bundled Drift design skills, and your own Figma tokens — then synthesize the best patterns into SwiftUI code for your iOS app.
 
 ## When to Use
 
@@ -20,6 +30,18 @@ Pull design inspiration from real-world apps (via Refero), production-ready comp
 | **Figma** | Your project's specific design tokens | Figma MCP (colors, typography, spacing from your file) |
 
 ## Workflow
+
+### Step 0 — Load Bundled Design Skills
+
+Before proposing visual changes, use the local skills bundled with this plugin:
+
+- `skills/project-design-profile` to find or create durable product/design context.
+- `skills/refero-first-ui-build` and `skills/refero-design` for reference-first design research when Refero is available.
+- `skills/impeccable` for layout, typography, accessibility, motion, and product UI critique.
+- `skills/design-taste-frontend` for dense, usable app-screen defaults.
+- `skills/anti-slop-design-review` before accepting the final design.
+
+Do not assume these skills are installed globally; use the copies inside `${CLAUDE_PLUGIN_ROOT}/skills/`.
 
 ### Step 1 — Analyze the Current Screen
 
@@ -109,6 +131,7 @@ Now combine insights from all three sources:
 1. **Layout structure** from Refero (how do real apps arrange this screen?)
 2. **Component quality** from 21st.dev (production-ready polish and patterns)
 3. **Brand tokens** from Figma (your specific colors, fonts, spacing)
+4. **Craft rules** from the bundled Drift design skills (density, typography, visual hierarchy, anti-slop checks)
 
 Generate SwiftUI code that:
 - Uses your project's existing design tokens and color scheme
@@ -118,7 +141,7 @@ Generate SwiftUI code that:
 
 ### Step 7 — Validate with drift-check
 
-After generating/modifying the screen, run `/drift-check` to verify:
+After generating/modifying the screen, run `/drift:check` to verify:
 - The new screen scores well against any existing Figma design
 - Visual consistency with other screens is maintained
 - No regressions introduced in other views

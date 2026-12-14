@@ -1,26 +1,30 @@
-import type { Metadata } from "next";
-import { Inter } from "next/font/google";
-import "./globals.css";
-import { Nav } from "./Nav";
-
-const inter = Inter({ subsets: ["latin"] });
+import type { Metadata } from 'next';
+import { GeistSans } from 'geist/font/sans';
+import { GeistMono } from 'geist/font/mono';
+import './globals.css';
 
 export const metadata: Metadata = {
-  title: "Drift — Design Compliance Dashboard",
-  description: "Visual QA dashboard for iOS design compliance",
+  title: 'Drift',
+  description: 'Screens, errors and failed requests from your latest Drift check.',
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+// Runs before paint: saved choice wins, otherwise light during the day and dark at night.
+const themeScript = `(() => {
+  try {
+    const saved = localStorage.getItem('drift-theme');
+    const h = new Date().getHours();
+    const dark = saved ? saved === 'dark' : (h < 7 || h >= 19);
+    if (dark) document.documentElement.classList.add('dark');
+  } catch {}
+})();`;
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className="dark">
-      <body className={`${inter.className} bg-[#0a0a0a] text-gray-200 min-h-screen`}>
-        <Nav />
-        <main>{children}</main>
-      </body>
+    <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+      </head>
+      <body className="min-h-dvh">{children}</body>
     </html>
   );
 }

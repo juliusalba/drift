@@ -78,10 +78,9 @@ def search_unsplash(query: str, count: int = 5, orientation: str = "portrait") -
     access_key = CREDS.get("unsplash", "")
 
     if not access_key:
-        print("WARNING: No Unsplash API key found. Set UNSPLASH_ACCESS_KEY or configure in DriftBar settings.")
+        print("ERROR: No Unsplash API key configured. Set UNSPLASH_ACCESS_KEY or configure in DriftBar settings.")
         print("  Get a free key at: https://unsplash.com/developers")
-        # Fall back to source URLs (limited, no metadata)
-        return _unsplash_source_fallback(query, count, orientation)
+        return []
 
     params = urllib.parse.urlencode({
         "query": query,
@@ -120,22 +119,7 @@ def search_unsplash(query: str, count: int = 5, orientation: str = "portrait") -
 
     except Exception as e:
         print(f"Unsplash API error: {e}")
-        return _unsplash_source_fallback(query, count, orientation)
-
-
-def _unsplash_source_fallback(query: str, count: int, orientation: str) -> list:
-    """Fallback to Unsplash Source URLs when no API key is available."""
-    size = "1080x1920" if orientation == "portrait" else "1920x1080"
-    urls = []
-    for i in range(count):
-        encoded = urllib.parse.quote(query)
-        urls.append({
-            "url_regular": f"https://source.unsplash.com/{size}/?{encoded}&sig={i}",
-            "source": "unsplash_source",
-            "license": "Unsplash License",
-            "note": "Limited results without API key. Configure key in DriftBar for better results.",
-        })
-    return urls
+        return []
 
 
 # ─── Pexels API ─────────────────────────────────────────────────────

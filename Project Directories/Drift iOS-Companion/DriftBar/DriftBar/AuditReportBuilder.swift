@@ -18,24 +18,32 @@ enum AuditReportBuilder {
     }
 
     static func build(_ input: Input) throws -> URL {
-        let ts = Self.timestamp(input.finishedAt)
+        // Second-resolution timestamps collide when two runs finish in the
+        // same second — suffix with a short UUID.
+        let ts = Self.timestamp(input.finishedAt) + "-" + String(UUID().uuidString.prefix(6))
         let outDir = input.projectDirectory
             .appendingPathComponent("drift-reports", isDirectory: true)
             .appendingPathComponent("audit-fix-\(ts)", isDirectory: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
-        // Copy any provided screenshots into the report dir so the HTML is self-contained.
+        // Copy any provided screenshots into the report dir so the HTML is
+        // self-contained. Only reference the file when the copy succeeded —
+        // otherwise the report renders a broken <img>.
         var localBefore: String?
         var localAfter: String?
         if let b = input.beforeShot {
             let dest = outDir.appendingPathComponent("before.png")
-            try? FileManager.default.copyItem(at: b, to: dest)
-            localBefore = "before.png"
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.copyItem(at: b, to: dest)) != nil {
+                localBefore = "before.png"
+            }
         }
         if let a = input.afterShot {
             let dest = outDir.appendingPathComponent("after.png")
-            try? FileManager.default.copyItem(at: a, to: dest)
-            localAfter = "after.png"
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.copyItem(at: a, to: dest)) != nil {
+                localAfter = "after.png"
+            }
         }
 
         let html = Self.renderHTML(input, beforeName: localBefore, afterName: localAfter)
@@ -120,7 +128,7 @@ enum AuditReportBuilder {
               <div class="logo"></div>
               <div>
                 <div class="title">Drift · audit fix report</div>
-                <div class="subtitle">\(dateStr) · \(i.projectDirectory.lastPathComponent)</div>
+                <div class="subtitle">\(dateStr) · \(escape(i.projectDirectory.lastPathComponent))</div>
               </div>
             </div>
             <div class="stats">

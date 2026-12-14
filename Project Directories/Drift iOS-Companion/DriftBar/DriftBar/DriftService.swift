@@ -48,20 +48,29 @@ final class DriftService: ObservableObject {
 
     // MARK: - Watching
 
+    /// Newest build log seen for the watched project; nil until the first check.
+    private var lastSeenBuildLog: Date?
+
     func startWatching() {
         guard buildWatcher == nil else { return }
 
         buildWatcher = BuildWatcher(
             onBuildCompleted: { [weak self] in
                 Task { @MainActor in
-                    guard let self else { return }
-                    // Auto-run design audit on every successful build — unless the fixer is
-                    // mid-run (which rebuilds the target and would re-fire the audit in a loop).
-                    if !AuditFixer.isActive {
-                        AuditStore.shared.autoScanIfConfigured(path: self.settings.watchedProjectPath)
-                    }
-                    guard self.settings.autoRunOnBuild else { return }
-                    self.runDriftCheck()
+                    guard let self, self.settings.autoRunOnBuild, !AuditFixer.isActive else { return }
+                    // DerivedData changes for every project and whenever a folder is created or
+                    // deleted. Only a new build log of the watched project counts as a build (#29).
+                    let path = self.settings.watchedProjectPath
+                    let since = self.lastSeenBuildLog
+                    let newest = await Task.detached(priority: .utility) {
+                        BuildWatcher.newestBuildLog(forProject: path)
+                    }.value
+                    guard let newest, newest > (since ?? .distantPast) else { return }
+                    self.lastSeenBuildLog = newest
+                    guard since != nil else { return }  // first look only sets the baseline
+                    // After a build: the local audit only. A Drift check opens a window and uses
+                    // Claude, so it runs only when clicked.
+                    AuditStore.shared.autoScanIfConfigured(path: path)
                 }
             },
             onReportsChanged: { [weak self] in
@@ -170,7 +179,10 @@ final class DriftService: ObservableObject {
             }
         }
 
-        screenshotCache[screenName] = nil
+        // `cache[key] = nil` would REMOVE the key (no negative caching) — use
+        // updateValue so misses are cached too and we stop re-probing the disk
+        // on every popover render.
+        screenshotCache.updateValue(nil, forKey: screenName)
         return nil
     }
 
@@ -346,10 +358,26 @@ final class DriftService: ObservableObject {
         openClaudeWithPrompt(prompt, in: projectPath)
     }
 
+    /// Single-quote a string for POSIX shells. Closes the quote, emits an
+    /// escaped quote, reopens — safe for paths containing `'`, `$`, backticks.
+    nonisolated static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Escape a string for embedding inside an AppleScript double-quoted
+    /// literal. Backslashes first, then quotes.
+    nonisolated static func appleScriptQuote(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+         .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     /// Write prompt to a temp file and open Claude Code via Terminal to avoid escaping issues.
     private func openClaudeWithPrompt(_ prompt: String, in projectPath: String) {
-        // Write prompt to a temp file to avoid shell escaping issues
-        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("drift_fix_prompt.txt")
+        // Write prompt to a temp file to avoid shell escaping issues.
+        // Unique name — a fixed one let concurrent fix invocations clobber
+        // each other.
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drift_fix_prompt-\(UUID().uuidString.prefix(8)).txt")
         do {
             try prompt.write(to: tmpFile, atomically: true, encoding: .utf8)
         } catch {
@@ -359,12 +387,12 @@ final class DriftService: ObservableObject {
             return
         }
 
-        let shellCmd = "cd '\(projectPath)' && claude \"$(cat '\(tmpFile.path)')\""
+        let shellCmd = "cd \(Self.shellQuote(projectPath)) && claude \"$(cat \(Self.shellQuote(tmpFile.path)))\""
 
         let appleScript = """
         tell application "Terminal"
             activate
-            do script "\(shellCmd.replacingOccurrences(of: "\"", with: "\\\""))"
+            do script "\(Self.appleScriptQuote(shellCmd))"
         end tell
         """
 
@@ -432,40 +460,21 @@ final class DriftService: ObservableObject {
             .appendingPathComponent("drift-run-\(UUID().uuidString.prefix(6)).command")
         let script = """
         #!/bin/zsh
-        cd "\(projectPath)" || exit 1
+        # Path is shell-quoted at generation time — never expanded by zsh.
+        PROJECT_DIR=\(Self.shellQuote(projectPath))
+        cd "$PROJECT_DIR" || exit 1
         clear
 
-        # Find a Node runtime that doesn't crash claude-code.
-        # Homebrew's v25 ships with a bundling bug that breaks the CLI — prefer v24/v22.
-        find_node() {
-          for cand in \\
-            "/usr/local/bin/node" \\
-            "$HOME/.nvm/versions/node/v22.20.0/bin/node" \\
-            "$HOME/.nvm/versions/node/v20.18.0/bin/node" \\
-            "/opt/homebrew/bin/node"; do
-            if [ -x "$cand" ]; then
-              v=$("$cand" --version 2>/dev/null | sed 's/^v//;s/\\..*//')
-              if [ -n "$v" ] && [ "$v" -lt 25 ]; then
-                echo "$cand"; return 0
-              fi
-            fi
+        # Locate the claude CLI. Modern installs are native executables (or
+        # scripts with their own shebang) — exec it directly; wrapping it in a
+        # hand-picked node binary broke every non-JS install.
+        CLAUDE_BIN=$(command -v claude 2>/dev/null)
+        if [ -z "$CLAUDE_BIN" ]; then
+          for cand in "$HOME/.local/bin/claude" "/opt/homebrew/bin/claude" "/usr/local/bin/claude" "$HOME/.claude/local/claude"; do
+            if [ -x "$cand" ]; then CLAUDE_BIN="$cand"; break; fi
           done
-          return 1
-        }
-
-        NODE_BIN=$(find_node)
-        CLAUDE_JS="/usr/local/bin/claude"
-        if [ -z "$NODE_BIN" ]; then
-          echo "⚠️  No compatible Node.js found (need <v25). Install Node 22 LTS:"
-          echo "    brew install node@22   OR   nvm install 22"
-          echo "Press any key to close…"
-          read -k1; exit 1
         fi
-        if [ ! -x "$CLAUDE_JS" ]; then
-          # Fall back to PATH lookup if the canonical install moved
-          CLAUDE_JS=$(command -v claude 2>/dev/null)
-        fi
-        if [ -z "$CLAUDE_JS" ]; then
+        if [ -z "$CLAUDE_BIN" ]; then
           echo "⚠️  claude CLI not found. Install from https://claude.com/code"
           echo "Press any key to close…"
           read -k1; exit 1
@@ -492,11 +501,11 @@ final class DriftService: ObservableObject {
         printf '\\033[0m'
 
         echo ""
-        echo "  Model:       Claude Opus 4.7"
+        echo "  Model:       \(DriftClaude.displayName)"
         echo "  Auth:        Claude subscription (OAuth)"
         echo "  Permissions: dangerously-skip  (edits + shell without prompts)"
-        echo "  Project:     \(projectPath)"
-        echo "  Runtime:     $NODE_BIN ($($NODE_BIN --version))"
+        echo "  Project:     $PROJECT_DIR"
+        echo "  CLI:         $CLAUDE_BIN"
         echo ""
         echo "  Starting with /drift-check — runs the full audit + fix loop."
         echo "  Other useful commands once the session is live:"
@@ -511,8 +520,8 @@ final class DriftService: ObservableObject {
         unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
         unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX
 
-        exec "$NODE_BIN" "$CLAUDE_JS" \\
-          --model claude-opus-4-7 \\
+        exec "$CLAUDE_BIN" \\
+          --model \(DriftClaude.model) \\
           --dangerously-skip-permissions \\
           "/drift-check"
         """

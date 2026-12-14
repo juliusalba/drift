@@ -1,16 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getRun } from '@/lib/data';
 
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
+export const dynamic = 'force-dynamic';
+
+export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const run = await getRun(id);
-
-  if (!run) {
-    return NextResponse.json({ error: 'Run not found' }, { status: 404 });
-  }
-
-  return NextResponse.json(run);
+  return run ? NextResponse.json(run) : NextResponse.json({ error: 'Not found' }, { status: 404 });
 }

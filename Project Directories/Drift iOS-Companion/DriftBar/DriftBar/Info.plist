@@ -22,5 +22,17 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Drift opens Terminal to run Claude Code fix sessions. Without this, the "Fix with Claude" button can only copy the prompt to your clipboard.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Drift runs Claude Code against iOS projects. Claude may read files anywhere in your home folder while auditing. Grant once and the prompt will stop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Drift runs Claude Code against iOS projects. Claude may read files anywhere in your home folder while auditing.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Drift may read design assets or reference screenshots you've downloaded.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Drift may read iOS projects stored on external drives.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Drift may read iOS projects stored on network volumes.</string>
 </dict>
 </plist>

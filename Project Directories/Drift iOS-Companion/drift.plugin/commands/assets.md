@@ -1,3 +1,7 @@
+---
+description: Find stock photos, apply image effects, and export to Xcode asset catalogs
+---
+
 # /drift-assets — Stock Photos & Visual Asset Pipeline
 
 Find stock photos, apply professional image effects, and export directly to your Xcode asset catalog.

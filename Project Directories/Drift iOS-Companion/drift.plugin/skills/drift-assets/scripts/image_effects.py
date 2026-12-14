@@ -17,14 +17,27 @@ import os
 import json
 import math
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 from PIL import Image, ImageFilter, ImageEnhance, ImageDraw
+
+
+def _require_numpy():
+    """Raise a clear error when an effect needs numpy and it is missing."""
+    if np is None:
+        raise RuntimeError(
+            "numpy is required for this image effect. Install with: pip3 install numpy"
+        )
 
 
 # ─── Individual Effects (numpy-vectorized) ───────────────────────────
 
 def apply_grain(img: Image.Image, intensity: float = 0.15, **_) -> Image.Image:
     """Add film grain noise using numpy."""
+    _require_numpy()
     arr = np.array(img, dtype=np.float32)
     noise = np.random.normal(0, intensity * 255, arr.shape[:2])
     # Apply same noise to R, G, B channels
@@ -35,6 +48,7 @@ def apply_grain(img: Image.Image, intensity: float = 0.15, **_) -> Image.Image:
 
 def apply_duotone(img: Image.Image, dark: tuple = (20, 0, 40), light: tuple = (255, 200, 100), **_) -> Image.Image:
     """Map image to two colors based on luminance using numpy."""
+    _require_numpy()
     gray = np.array(img.convert('L'), dtype=np.float32) / 255.0
     h, w = gray.shape
 
@@ -57,6 +71,7 @@ def apply_gradient_overlay(
     **_,
 ) -> Image.Image:
     """Apply a gradient color overlay using numpy."""
+    _require_numpy()
     result = img.convert('RGBA')
     arr = np.array(result, dtype=np.float32)
     h, w = arr.shape[:2]
@@ -94,6 +109,7 @@ def apply_blur(img: Image.Image, radius: float = 5.0, **_) -> Image.Image:
 
 def apply_vignette(img: Image.Image, intensity: float = 0.5, radius: float = 0.8, **_) -> Image.Image:
     """Darken edges with a radial falloff using numpy."""
+    _require_numpy()
     result = img.convert('RGBA')
     arr = np.array(result, dtype=np.float32)
     h, w = arr.shape[:2]
@@ -134,6 +150,7 @@ def apply_color_grade(
         result = ImageEnhance.Color(result).enhance(saturation)
 
     if temperature != 0 or tint != 0:
+        _require_numpy()
         arr = np.array(result, dtype=np.float32)
         if arr.shape[2] >= 3:
             arr[:, :, 0] = np.clip(arr[:, :, 0] + temperature * 30, 0, 255)  # Red
@@ -151,6 +168,7 @@ def apply_desaturate(img: Image.Image, amount: float = 0.5, **_) -> Image.Image:
 
 def apply_overlay(img: Image.Image, color: tuple = (0, 0, 0), opacity: float = 0.3, **_) -> Image.Image:
     """Solid color overlay with opacity using numpy."""
+    _require_numpy()
     result = img.convert('RGBA')
     arr = np.array(result, dtype=np.float32)
 
@@ -360,7 +378,11 @@ def main():
         sys.exit(1)
 
     # Apply
-    result = apply_pipeline(img, steps)
+    try:
+        result = apply_pipeline(img, steps)
+    except RuntimeError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
     # Export
     try:

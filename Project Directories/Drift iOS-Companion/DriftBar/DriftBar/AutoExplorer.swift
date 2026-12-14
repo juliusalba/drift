@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import ImageIO
 
 /// Drives the booted iOS simulator by enumerating its accessibility tree via
 /// `idb describe-ui`, tapping the most distinct-looking elements with
@@ -109,7 +110,9 @@ final class AutoExplorer: ObservableObject {
         self.runID &+= 1
         let myRun = self.runID
 
-        let stamp = Self.timestampString()
+        // Second-resolution stamps collide on fast stop→start — suffix with a
+        // short UUID so two runs never share a directory.
+        let stamp = Self.timestampString() + "-" + String(UUID().uuidString.prefix(6))
         let dir = projectDirectory
             .appendingPathComponent("drift-reports", isDirectory: true)
             .appendingPathComponent("exploration", isDirectory: true)
@@ -298,7 +301,7 @@ final class AutoExplorer: ObservableObject {
             let bugs: [String]
             let runDeep = await MainActor.run { [weak self] in self?.deepCheck ?? false }
             if runDeep, let frame = after, verdict != .error {
-                bugs = await Self.analyzeScreen(at: frame)
+                bugs = await Self.analyzeScreen(at: frame, project: dir)
             } else {
                 bugs = []
             }
@@ -422,7 +425,7 @@ final class AutoExplorer: ObservableObject {
                 let bugs: [String]
                 let runDeep = await MainActor.run { [weak self] in self?.deepCheck ?? false }
                 if runDeep, let frame = after, verdict != .error {
-                    bugs = await Self.analyzeScreen(at: frame)
+                    bugs = await Self.analyzeScreen(at: frame, project: dir)
                 } else {
                     bugs = []
                 }
@@ -597,7 +600,7 @@ final class AutoExplorer: ObservableObject {
     /// "no bugs found" so a chatty model can't pollute the report with prose.
     /// The call is opt-in (deepCheck) — each one is ~3–5s, which would turn a
     /// 20-step run into a 1–2 minute thing.
-    nonisolated private static func analyzeScreen(at frame: URL) async -> [String] {
+    nonisolated private static func analyzeScreen(at frame: URL, project: URL) async -> [String] {
         guard let claude = findClaude() else { return [] }
         let prompt = """
         You are auditing an iOS app screenshot for visual/layout bugs a real user would notice.
@@ -610,23 +613,22 @@ final class AutoExplorer: ObservableObject {
 
         Return [] when nothing is wrong. Respond with ONLY the JSON array, no other text.
         """
-        let raw = runClaude(claude: claude, prompt: prompt, timeout: 20)
+        let raw = runClaude(claude: claude, prompt: prompt, timeout: 20, project: project)
         return parseBugs(from: raw)
     }
 
-    nonisolated private static func runClaude(claude: String, prompt: String, timeout: TimeInterval) -> String {
+    nonisolated private static func runClaude(claude: String, prompt: String, timeout: TimeInterval, project: URL) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: claude)
+        // Vision-only call: Read is the single tool it needs (to open the
+        // screenshot). No unattended shell/edit access.
         proc.arguments = ["-p", prompt,
-                          "--model", "claude-opus-4-7",
-                          "--dangerously-skip-permissions",
+                          "--model", DriftClaude.model,
+                          "--allowedTools", "Read",
                           "--output-format", "text"]
-        var env = ProcessInfo.processInfo.environment
-        for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] {
-            env.removeValue(forKey: k)
-        }
-        proc.environment = env
+        proc.currentDirectoryURL = FileManager.default.temporaryDirectory
+        // The run folder sits inside the project, so the repo's .claude-account login applies (#32).
+        proc.environment = ClaudeCLI.environment(projectDirectory: project)
 
         let out = Pipe()
         proc.standardOutput = out
@@ -665,33 +667,58 @@ final class AutoExplorer: ObservableObject {
     }
 
     nonisolated private static func findClaude() -> String? {
-        // Cheap duplicate of DriftSession.findClaude — kept local to avoid
-        // cross-file actor-isolation tangles.
-        let which = Process()
-        which.executableURL = URL(fileURLWithPath: "/bin/bash")
-        which.arguments = ["-lc", "command -v claude || true"]
-        let pipe = Pipe()
-        which.standardOutput = pipe
-        which.standardError = Pipe()
-        try? which.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        which.waitUntilExit()
-        let found = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !found.isEmpty, FileManager.default.isExecutableFile(atPath: found) { return found }
-        let candidates = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        ClaudeCLI.find()
     }
 
-    /// Byte-wise compare two PNGs. Equal bytes ⇒ equal pixels ⇒ the tap
-    /// produced no visible change — the cheapest dead-button detector we can
-    /// build without reaching for an LLM. Returns false on any read error so
-    /// we don't falsely flag things as responsive.
+    /// Tolerant visual compare for dead-button detection. Byte-equality was
+    /// useless in practice: a blinking caret, spinner frame, or status-bar
+    /// clock tick made genuinely dead buttons read as "responsive". Decode
+    /// both frames to a small RGBA bitmap, crop the status-bar strip, and call
+    /// them identical when fewer than 0.2% of pixels differ meaningfully.
+    /// Returns false (= "responsive") on decode errors — fail-open so read
+    /// problems never flag working buttons as dead.
     nonisolated private static func pixelsIdentical(_ a: URL, _ b: URL) -> Bool {
-        guard let da = try? Data(contentsOf: a),
-              let db = try? Data(contentsOf: b) else { return false }
-        if da.count != db.count { return false }
-        return SHA256.hash(data: da) == SHA256.hash(data: db)
+        let w = 200, h = 432
+        guard let pa = rgbaPixels(a, width: w, height: h),
+              let pb = rgbaPixels(b, width: w, height: h) else {
+            // Decode failure: fall back to byte equality.
+            guard let da = try? Data(contentsOf: a),
+                  let db = try? Data(contentsOf: b) else { return false }
+            return da == db
+        }
+        let statusBarRows = Int(Double(h) * 0.07) // skip the clock/battery strip
+        var differing = 0
+        for row in statusBarRows..<h {
+            for col in 0..<w {
+                let i = (row * w + col) * 4
+                let delta = abs(Int(pa[i]) - Int(pb[i]))
+                    + abs(Int(pa[i+1]) - Int(pb[i+1]))
+                    + abs(Int(pa[i+2]) - Int(pb[i+2]))
+                if delta > 24 { differing += 1 }
+            }
+        }
+        let total = (h - statusBarRows) * w
+        return Double(differing) / Double(total) < 0.002
+    }
+
+    /// Decode an image to a fixed-size RGBA8 buffer for comparison.
+    nonisolated private static func rgbaPixels(_ url: URL, width: Int, height: Int) -> [UInt8]? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        var buf = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+            guard let ctx = CGContext(
+                data: ptr.baseAddress,
+                width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? buf : nil
     }
 
     // MARK: - Helpers

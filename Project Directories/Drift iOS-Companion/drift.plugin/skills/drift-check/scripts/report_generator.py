@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Drift Report Generator — HTML/Markdown report with visual diffs."""
 
+import html
 import json
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def md_cell(value) -> str:
+    """Escape pipe characters so values can't break Markdown table cells."""
+    return str(value).replace('|', '\\|')
 
 
 def generate_markdown_report(run_data: dict, output_dir: str) -> str:
@@ -59,7 +65,7 @@ def generate_markdown_report(run_data: dict, output_dir: str) -> str:
             lines.append(f"| Type | Severity | Element | Status |")
             lines.append(f"|------|----------|---------|--------|")
             for d in discrepancies:
-                lines.append(f"| {d.get('type', '')} | {d.get('severity', '')} | {d.get('element', '')} | {d.get('status', 'open')} |")
+                lines.append(f"| {md_cell(d.get('type', ''))} | {md_cell(d.get('severity', ''))} | {md_cell(d.get('element', ''))} | {md_cell(d.get('status', 'open'))} |")
             lines.append(f"")
 
     if iterations:
@@ -92,6 +98,7 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
     summary = run_data.get('summary', {})
     score = summary.get('overall_score', 0)
     score_pct = f"{score:.0%}"
+    project_name = html.escape(str(run_data.get('project_name', 'Project')))
 
     score_color = '#22c55e' if score >= 0.9 else '#f59e0b' if score >= 0.7 else '#ef4444'
 
@@ -105,7 +112,7 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
             <div class="screen-card">
                 <div class="name">
                     <span class="badge {cls}">{icon}</span>
-                    {screen.get('name', 'Unknown')}
+                    {html.escape(str(screen.get('name', 'Unknown')))}
                     <span style="margin-left:auto; color:#737373; font-size:0.875rem;">{s:.0%}</span>
                 </div>
                 <div class="score-bar">
@@ -113,12 +120,12 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
                 </div>
             </div>"""
 
-    html = f"""<!DOCTYPE html>
+    html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Drift Report — {run_data.get('project_name', 'Project')}</title>
+    <title>Drift Report — {project_name}</title>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0a0a0a; color: #e5e5e5; }}
@@ -148,7 +155,7 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
     <div class="container">
         <div class="header">
             <h1>Drift Report</h1>
-            <p class="meta">{run_data.get('project_name', 'Project')} &middot; {datetime.now().strftime('%b %d, %Y %I:%M %p')}</p>
+            <p class="meta">{project_name} &middot; {datetime.now().strftime('%b %d, %Y %I:%M %p')}</p>
             <div class="score-ring">
                 <svg width="120" height="120">
                     <circle cx="60" cy="60" r="52" fill="none" stroke="#262626" stroke-width="8"/>
@@ -160,10 +167,10 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
             </div>
         </div>
         <div class="stats">
-            <div class="stat"><div class="number">{summary.get('total_screens', 0)}</div><div class="label">Screens</div></div>
-            <div class="stat"><div class="number">{summary.get('passing_screens', 0)}</div><div class="label">Passing</div></div>
-            <div class="stat"><div class="number">{summary.get('auto_fixed', 0)}</div><div class="label">Auto-Fixed</div></div>
-            <div class="stat"><div class="number">{summary.get('total_iterations', 0)}</div><div class="label">Iterations</div></div>
+            <div class="stat"><div class="number">{html.escape(str(summary.get('total_screens', 0)))}</div><div class="label">Screens</div></div>
+            <div class="stat"><div class="number">{html.escape(str(summary.get('passing_screens', 0)))}</div><div class="label">Passing</div></div>
+            <div class="stat"><div class="number">{html.escape(str(summary.get('auto_fixed', 0)))}</div><div class="label">Auto-Fixed</div></div>
+            <div class="stat"><div class="number">{html.escape(str(summary.get('total_iterations', 0)))}</div><div class="label">Iterations</div></div>
         </div>
         <div class="screens">
             <h2 style="font-size: 1.25rem; margin-bottom: 1rem;">Screens</h2>
@@ -175,7 +182,7 @@ def generate_html_report(run_data: dict, output_dir: str) -> str:
 
     report_path = os.path.join(output_dir, 'report.html')
     with open(report_path, 'w') as f:
-        f.write(html)
+        f.write(html_doc)
 
     return report_path
 
@@ -253,7 +260,9 @@ def main():
         print("Provide --data or --sample", file=sys.stderr)
         sys.exit(1)
 
-    output_dir = os.path.join(args.output, f"run-{run_data.get('id', 'unknown')}")
+    run_id = str(run_data.get('id', 'unknown'))
+    dir_name = run_id if run_id.startswith('run-') else f"run-{run_id}"
+    output_dir = os.path.join(args.output, dir_name)
 
     if args.format in ('md', 'both'):
         md_path = generate_markdown_report(run_data, output_dir)

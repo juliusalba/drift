@@ -121,16 +121,13 @@ enum KeychainService {
         guard !lines.isEmpty else { return nil }
 
         let content = lines.joined(separator: "\n")
-        do {
-            try content.write(to: envFile, atomically: true, encoding: .utf8)
-            // Set permissions to owner-only read/write
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: envFile.path
-            )
-            return envFile
-        } catch {
-            return nil
-        }
+        // Create with 0600 atomically — write-then-chmod leaves a window where
+        // the file exists with default permissions.
+        let ok = FileManager.default.createFile(
+            atPath: envFile.path,
+            contents: Data(content.utf8),
+            attributes: [.posixPermissions: 0o600]
+        )
+        return ok ? envFile : nil
     }
 }

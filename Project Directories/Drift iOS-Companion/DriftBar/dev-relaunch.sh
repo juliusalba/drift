@@ -42,14 +42,17 @@ if [[ ! -x "$APP/Contents/MacOS/DriftBar" ]]; then
   exit 1
 fi
 
+AGENT_PLIST="$HOME/Library/LaunchAgents/com.drift.bar.agent.plist"
 if (( LAUNCH )); then
   echo "▸ Killing any running DriftBar instances"
+  # Under launchd (launch-agent.sh) a kill would be restarted at once; unload it first.
+  [[ -f $AGENT_PLIST ]] && launchctl bootout "gui/$(id -u)/com.drift.bar.agent" 2>/dev/null || true
   pkill -f "DriftBar.app/Contents/MacOS/DriftBar" 2>/dev/null || true
   sleep 0.5
 fi
 
 if (( INSTALL )); then
-  echo "▸ Syncing /Applications/DriftBar.app (so login item picks up fresh build)"
+  echo "▸ Syncing /Applications/DriftBar.app (so launchd and login pick up the fresh build)"
   rm -rf "/Applications/DriftBar.app"
   cp -R "$APP" "/Applications/DriftBar.app"
 fi
@@ -58,7 +61,11 @@ if (( LAUNCH )); then
   TARGET="$APP"
   (( INSTALL )) && TARGET="/Applications/DriftBar.app"
   echo "▸ Launching $TARGET"
-  open "$TARGET"
+  if (( INSTALL )) && [[ -f $AGENT_PLIST ]]; then
+    launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+  else
+    open "$TARGET"
+  fi
   sleep 0.5
   pid=$(pgrep -f "DriftBar.app/Contents/MacOS/DriftBar" | head -1)
   ts=$(stat -f "%Sm" "$TARGET/Contents/MacOS/DriftBar")

@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
-import { getRunIndex } from '@/lib/data';
+import { listRuns } from '@/lib/data';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const index = await getRunIndex();
-  return NextResponse.json(index);
+  return NextResponse.json({ runs: await listRuns() });
 }
